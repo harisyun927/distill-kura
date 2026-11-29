@@ -171,19 +171,34 @@ def write_config(tmp_path, text):
     return str(p)
 
 
-def test_registry_reads_the_store_table_and_keeps_unknown_values(tmp_path):
+def test_registry_reads_the_store_table(tmp_path):
     Store(name="m", path=str(tmp_path / "m")).init_files()
     reg = Registry.load(write_config(tmp_path, f"""
 [stores.m]
 path = "{tmp_path / 'm'}"
 [stores.m.recall]
-prefilter = "someday"
+prefilter = "fts"
 prefilter_top = 30
 prefilter_fallback = false
 """))
     st = reg.store("m")
     assert st.extra["recall"]["prefilter_top"] == 30
-    assert prefilter_cfg(st)["mode"] == "off"                      # unknown value: off
+    assert prefilter_cfg(st)["mode"] == "fts"
+
+
+@pytest.mark.parametrize("val", ["fst", "someday", "FTS"])
+def test_registry_refuses_an_unknown_prefilter_value_by_name(tmp_path, val):
+    """The LOAD path: a mistyped mode stops the load and names the value. (recall()
+    handed a bad table directly, with no registry in between, still reads it as off;
+    that other path is test_bad_settings_are_off_or_defaults.)"""
+    Store(name="m", path=str(tmp_path / "m")).init_files()
+    with pytest.raises(ValueError, match=r"prefilter.*'" + val + "'"):
+        Registry.load(write_config(tmp_path, f"""
+[stores.m]
+path = "{tmp_path / 'm'}"
+[stores.m.recall]
+prefilter = "{val}"
+"""))
 
 
 @pytest.mark.parametrize("bad", ['prefilter_tpo = 3', 'prefilter_top = "3"'])

@@ -120,8 +120,9 @@ _FASTPATH_TYPES = {"enabled": bool, "gate": (int, float), "cues": bool}
 _WARM_TYPES = {"enabled": bool, "question": str, "timeout": (int, float)}
 # Narrowing the index the thinker reads when tier zero is silent (`recall.py`).
 # Per store only — recall reads it from the store, the callers pass no table. An
-# unknown `prefilter` VALUE is read as "off" by recall, never refused here: a
-# switch that only speeds recall up must not be able to stop a server starting.
+# unknown `prefilter` VALUE is refused at load, by name (`_check_recall`): a mistyped
+# "fst" must not leave the operator believing the narrowing is on.
+from .recall import PREFILTER_MODES as _PREFILTER_MODES  # one list
 _RECALL_TYPES = {"prefilter": str, "prefilter_top": int, "prefilter_votes": int,
                  "prefilter_min": int, "prefilter_fallback": bool}
 # One mouth `kura pay-forward` bakes the resident map into (`payforward.py`). `url` is
@@ -275,6 +276,10 @@ def _check_types(name: str, sc: dict) -> None:
     _check_table(f"stores.{name}.warm", sc.get("warm") or {}, _WARM_TYPES)
     _check_unknown(f"stores.{name}.recall", sc.get("recall") or {}, _RECALL_TYPES)
     _check_table(f"stores.{name}.recall", sc.get("recall") or {}, _RECALL_TYPES)
+    pf = (sc.get("recall") or {}).get("prefilter")
+    if pf is not None and pf not in _PREFILTER_MODES:
+        raise ValueError(f"[stores.{name}.recall] prefilter must be one of "
+                         f"{list(_PREFILTER_MODES)}, got {pf!r}")
 
 
 def _real(path: str) -> str:
