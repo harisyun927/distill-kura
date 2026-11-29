@@ -1149,13 +1149,18 @@ class Store:
         if not is_memory_file(f"{name}.md"):
             return {"ok": False, "applied": False,
                     "error": f"{name!r} is not a name a memory can carry"}
-        if name not in {r["slug"] for r in self.live_tombstones()}:
+        # A crash that cut a transaction for this name is not "nothing forgotten": go
+        # through the lock, whose replay finishes it, as every write door does.
+        pending = [op for op, sl in self._wal_pending() if sl == name]
+        if not pending and name not in {r["slug"] for r in self.live_tombstones()}:
             return missing
         if (r := self._direct_refused()) or (r := self._substitution_refusal()):
             return {**r, "applied": False}
         with self._locked():
             rec = {r["slug"]: r for r in self.live_tombstones()}.get(name)
             if not rec:
+                if "unforget" in pending and self.resolve_exact(name):
+                    return {"ok": True, "applied": True, "slug": name, "replayed": True}
                 return missing
             kept = str(rec.get("kept_as") or "")
             src = os.path.join(self.path, kept)
@@ -1570,6 +1575,23 @@ class Store:
             if hashlib.sha256(data).hexdigest() != sha:
                 return None
         return intent
+
+    def _wal_pending(self) -> list[tuple]:
+        """(op, slug) of each transaction a crash left in the WAL. Read only to decide
+        that a no-op answer must first take the lock; replay still judges each one."""
+        try:
+            txids = sorted(os.listdir(self._wal_dir))
+        except OSError:
+            return []
+        out = []
+        for t in txids:
+            try:
+                with open(os.path.join(self._wal_dir, t, "intent.json"), encoding="utf-8") as f:
+                    i = json.load(f)
+                out.append((i.get("op"), i.get("slug")))
+            except (OSError, ValueError, AttributeError):
+                out.append((None, None))
+        return out
 
     def _wal_replay(self) -> dict:
         """Finish what a crash interrupted. Must run under the lock, BEFORE any new

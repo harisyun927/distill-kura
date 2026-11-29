@@ -481,3 +481,49 @@ def test_the_commit_gate_refuses_every_target_before_writing(tmp_path):
         assert s._tx_refusal({t: None if t == "MEMORY.md" else b"x"})
     assert s._tx_refusal({"x.md": b"x", "MEMORY.md": b"", "_still/tombstones.jsonl": b"",
                           "_still/forgotten/x.md": None}) is None
+
+
+def _cut_after_first(op):
+    """An `_apply` that dies right after the first target of `op` is in place."""
+    real = Store._apply
+
+    def dying(self, txdir, intent):
+        if intent.get("op") == op:
+            e = intent["files"][0]
+            os.makedirs(os.path.dirname(os.path.join(self.path, e["target"])), exist_ok=True)
+            with open(os.path.join(txdir, e["payload"]), "rb") as f:
+                self._replace_file(os.path.join(self.path, e["target"]), f.read())
+            raise PowerLoss()
+        return real(self, txdir, intent)
+    return dying
+
+
+def test_retrying_a_cut_unforget_finishes_it(tmp_path, monkeypatch):
+    """Round 2 P2: the ledger already says `unforget`, the memory is not back yet."""
+    s = make(tmp_path)
+    assert s.remember_direct("x", "trigger x", "body x")["ok"]
+    assert s.forget("x", "asked")["ok"]
+    monkeypatch.setattr(Store, "_apply", _cut_after_first("unforget"))
+    with pytest.raises(PowerLoss):
+        s.unforget("x")
+    monkeypatch.undo()
+    assert [t["op"] for t in tomb_lines(s)] == ["forget", "unforget"]
+    assert not os.path.exists(s.file_of("x"))
+    frozen = Store(name="t", path=s.path, write_policy=FROZEN, forget_policy=FORGET_APPLY)
+    assert not frozen.unforget("x")["ok"] and not os.path.exists(s.file_of("x"))
+    r = Store(name="t", path=s.path, forget_policy=FORGET_APPLY).unforget("x")
+    assert r["ok"] and r["applied"] and "body x" in s.read_exact("x")
+    assert os.listdir(s._wal_dir) == []
+    assert not os.path.exists(os.path.join(s.still, "forgotten", "x.md"))
+
+
+def test_retrying_a_cut_forget_finishes_it(tmp_path, monkeypatch):
+    s = make(tmp_path)
+    assert s.remember_direct("x", "trigger x", "body x")["ok"]
+    monkeypatch.setattr(Store, "_apply", _cut_after_first("forget"))
+    with pytest.raises(PowerLoss):
+        s.forget("x", "asked")
+    monkeypatch.undo()
+    r = Store(name="t", path=s.path, forget_policy=FORGET_APPLY).forget("x", "asked")
+    assert r["ok"] and r["already"] and os.listdir(s._wal_dir) == []
+    assert not os.path.exists(s.file_of("x")) and [t["op"] for t in tomb_lines(s)] == ["forget"]
