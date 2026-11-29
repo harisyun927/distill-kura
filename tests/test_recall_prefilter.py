@@ -53,6 +53,16 @@ def index_part(prompt: str, s: Store) -> str:
     return prompt[len(head):]
 
 
+# The reply keys that differ between two identical recalls (clocks, and where a run
+# happened). Whole-reply comparisons drop these and nothing else — one place, so a key
+# added later (`timings`, `path`) is excluded here and not by editing every test.
+VOLATILE = frozenset({"elapsed_s", "fastpath_ms", "timings", "path"})
+
+
+def stable(reply: dict) -> dict:
+    return {k: v for k, v in reply.items() if k not in VOLATILE}
+
+
 def test_off_is_the_old_reply_exactly(tmp_path):
     s = a_store(tmp_path)
     q = "索引の作り直し"
@@ -62,8 +72,7 @@ def test_off_is_the_old_reply_exactly(tmp_path):
         d = recall(s, t, q, fastpath_cfg=NOFP, recall_cfg=cfg)
         assert t.prompts == [pick_prompt(s)]
         assert "prefilter" not in d
-        assert {k: v for k, v in d.items() if k != "elapsed_s"} == \
-            {k: v for k, v in base.items() if k != "elapsed_s"}
+        assert stable(d) == stable(base)
 
 
 def test_on_sends_only_candidate_lines_in_index_order(tmp_path):
