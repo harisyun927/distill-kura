@@ -78,10 +78,11 @@ _STORE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}[a-z0-9]$")
 # otherwise; extensions use an `x_` prefix so they are visibly not ours.
 STORE_KEYS = {"path", "label", "readonly", "write_policy", "persona", "charter",
               "model_profile"}
-NESTED_KEYS = {"distill", "prefill", "fastpath", "warm"}
+NESTED_KEYS = {"distill", "prefill", "fastpath", "warm", "recall"}
 _TYPES = {"path": str, "label": str, "readonly": bool, "write_policy": str,
           "persona": str, "charter": str, "model_profile": str,
-          "distill": dict, "prefill": dict, "fastpath": dict, "warm": dict}
+          "distill": dict, "prefill": dict, "fastpath": dict, "warm": dict,
+          "recall": dict}
 # The nested tables need checking too: `inherit_global_journals = "false"` is a STRING,
 # therefore truthy, so a store inherited the global intake it had explicitly declined.
 _DISTILL_TYPES = {"inherit_global_journals": bool, "journals": dict, "language": str,
@@ -117,6 +118,12 @@ _FASTPATH_TYPES = {"enabled": bool, "gate": (int, float), "cues": bool}
 # answer is never read; `timeout` must outlast a cold prefill of the whole index (279 s
 # measured 2026-09-03), which is why it is not the thinker's own 120 s default.
 _WARM_TYPES = {"enabled": bool, "question": str, "timeout": (int, float)}
+# Narrowing the index the thinker reads when tier zero is silent (`recall.py`).
+# Per store only — recall reads it from the store, the callers pass no table. An
+# unknown `prefilter` VALUE is read as "off" by recall, never refused here: a
+# switch that only speeds recall up must not be able to stop a server starting.
+_RECALL_TYPES = {"prefilter": str, "prefilter_top": int, "prefilter_votes": int,
+                 "prefilter_min": int, "prefilter_fallback": bool}
 # One mouth `kura pay-forward` bakes the resident map into (`payforward.py`). `url` is
 # the llama.cpp-compatible server's BASE — the slots API lives beside /v1, not under it
 # — and `store` names whose map the mouth wears.
@@ -266,6 +273,8 @@ def _check_types(name: str, sc: dict) -> None:
     _check_table(f"stores.{name}.fastpath", sc.get("fastpath") or {}, _FASTPATH_TYPES)
     _check_unknown(f"stores.{name}.warm", sc.get("warm") or {}, _WARM_TYPES)
     _check_table(f"stores.{name}.warm", sc.get("warm") or {}, _WARM_TYPES)
+    _check_unknown(f"stores.{name}.recall", sc.get("recall") or {}, _RECALL_TYPES)
+    _check_table(f"stores.{name}.recall", sc.get("recall") or {}, _RECALL_TYPES)
 
 
 def _real(path: str) -> str:
@@ -493,6 +502,10 @@ class Registry:
         _check_table("fastpath", raw.get("fastpath") or {}, _FASTPATH_TYPES)
         _check_unknown("warm", raw.get("warm") or {}, _WARM_TYPES)
         _check_table("warm", raw.get("warm") or {}, _WARM_TYPES)
+        if "recall" in raw:
+            # A global table here would be read by nothing — the switch the operator
+            # believes they threw. Say where it goes instead.
+            raise ValueError("[recall] is per store: write it as [stores.<name>.recall]")
         srv = raw.get("server") or {}
         default = srv.get("default") or next(iter(stores))
         if default not in stores:

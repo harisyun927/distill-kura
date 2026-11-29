@@ -219,7 +219,8 @@ def _cited(name: str, qn: str) -> bool:
             and re.search(rf"(?<![a-z0-9-]){re.escape(name)}(?![a-z0-9-])", qn) is not None)
 
 
-def _score(idx: _Index, question: str, top: int, gate: float) -> tuple[list[dict], str]:
+def _score(idx: _Index, question: str, top: int, gate: float,
+           runners: list[str] | None = None, k: int = 0) -> tuple[list[dict], str]:
     qn = re.sub(r"\s+", " ", _norm(question)).strip()
     q_tok, q3, q2 = _words(question), _grams(question, 3), _grams(question, 2)
 
@@ -285,6 +286,11 @@ def _score(idx: _Index, question: str, top: int, gate: float) -> tuple[list[dict
     top1 = ranked[0][1]
     top2 = ranked[1][1] if len(ranked) > 1 else 0.0
     if top1 < gate or (top2 > 0 and top1 / top2 < GATE_RATIO):
+        # The vote that was too weak to answer is still a ranking. `runners` lets
+        # recall's prefilter take the top `k` of it as CANDIDATES for the thinker;
+        # the verdict and the empty hits are exactly what they were without it.
+        if runners is not None:
+            runners += [idx.mems[i]["slug"] for i, _ in ranked[:max(0, k)]]
         return [], "no-confident-hit"
     hits = []
     for i, s in ranked[:max(1, top)]:
@@ -296,7 +302,8 @@ def _score(idx: _Index, question: str, top: int, gate: float) -> tuple[list[dict
 
 
 def lookup(store: Store, question: str, top: int = 3,
-           gate: float = DEFAULT_GATE, cues: bool = True, body: bool = True) -> dict:
+           gate: float = DEFAULT_GATE, cues: bool = True, body: bool = True,
+           runners_up: int = 0) -> dict:
     """→ {"hits": [{slug, score, heads}…], "verdict": "ok"|"no-confident-hit"|"untestable", "ms"}.
 
     Empty hits is the honest answer, never a failure: it means "this question needs
@@ -306,7 +313,11 @@ def lookup(store: Store, question: str, top: int = 3,
     question contains, unique in the store, routes straight to its memory. It is
     NOT mixed into the scoring (no weights, no gate arithmetic) — the shared word
     either names one memory or the pre-head is silent, and the five heads run
-    exactly as before."""
+    exactly as before.
+
+    `runners_up > 0` adds a `runners_up` key: on a "no-confident-hit", the top
+    `runners_up` slugs of the vote that was refused (otherwise []). At 0 the reply
+    is the same dict it always was."""
     t0 = time.perf_counter()
     if cues:
         from .cues import CueLedger
@@ -317,9 +328,13 @@ def lookup(store: Store, question: str, top: int = 3,
                     "verdict": "ok", "cue": cue["cue"],
                     "ms": round((time.perf_counter() - t0) * 1000, 3)}
     idx = index_for(store, body=body)
-    hits, verdict = _score(idx, question, top, float(gate))
-    return {"hits": hits, "verdict": verdict, "cue": None,
-            "ms": round((time.perf_counter() - t0) * 1000, 3)}
+    runners: list[str] | None = [] if runners_up > 0 else None
+    hits, verdict = _score(idx, question, top, float(gate), runners, runners_up)
+    out = {"hits": hits, "verdict": verdict, "cue": None,
+           "ms": round((time.perf_counter() - t0) * 1000, 3)}
+    if runners is not None:
+        out["runners_up"] = runners
+    return out
 
 
 def doctor_info(store: Store) -> dict:

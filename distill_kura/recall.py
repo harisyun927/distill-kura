@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import time
 
-from . import fastpath
+from . import fastpath, fts
 from .store import LINK_TARGET, Store
 from .thinker import Endpoint
 from .tokens import estimate
@@ -53,8 +54,12 @@ def pick_prompt(store: Store) -> str:
     return PICK_SYS.format(label=store.label) + store.index_text()
 
 
-def pick_by_meaning(store: Store, thinker: Endpoint, question: str, top: int) -> list[str] | None:
-    raw = thinker.ask(pick_prompt(store), question, max_tokens=500)
+def pick_by_meaning(store: Store, thinker: Endpoint, question: str, top: int,
+                    index: str | None = None) -> list[str] | None:
+    """`index` replaces the store's index in the prompt (the prefilter's narrowed
+    lines); None is the whole index, byte for byte what `pick_prompt` builds."""
+    prompt = pick_prompt(store) if index is None else PICK_SYS.format(label=store.label) + index
+    raw = thinker.ask(prompt, question, max_tokens=500)
     if raw is None:
         return None
     m = re.search(r"\[.*?\]", raw, re.S)
@@ -104,6 +109,50 @@ def pick_by_words(store: Store, question: str, top: int) -> list[str]:
     return [s for _, s in scored[:top]]
 
 
+# ── prefilter: narrow the index before the thinker reads it ─────────────────
+# `[stores.<name>.recall]`. Off unless a store asks; any value but "fts" is off.
+PREFILTER_MODES = ("off", "fts")
+PREFILTER_DEFAULTS = {"prefilter_top": 20, "prefilter_votes": 10, "prefilter_min": 5}
+
+
+def prefilter_cfg(store: Store, given: dict | None = None) -> dict:
+    """The store's prefilter settings, defaults applied. Read defensively: the
+    registry checks types at load, but a hand-built Store or a caller's dict is not
+    checked, and a bad knob must cost the speed-up, never the recall."""
+    c = given if given is not None else store.extra.get("recall")
+    c = c if isinstance(c, dict) else {}
+    out = {"mode": c.get("prefilter") if c.get("prefilter") in PREFILTER_MODES else "off",
+           "fallback": c.get("prefilter_fallback") is not False}
+    for k, d in PREFILTER_DEFAULTS.items():
+        v = c.get(k, d)
+        out[k] = v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else d
+    return out
+
+
+def narrow_index(store: Store, slugs: list[str]) -> tuple[str, int]:
+    """The index lines that link any of `slugs`, whole and in index order, and how
+    many of `slugs` they cover. A family line (`[A](a.md)/[B](b.md)`) goes in whole
+    when one of its memories is a candidate — the line is the recognition trigger."""
+    want, keep, found = set(slugs), [], set()
+    for line in store._uncommented(store.index_text()).splitlines():
+        hit = {s.strip() for s in LINK_TARGET.findall(line)} & want
+        if hit:
+            keep.append(line)
+            found |= hit
+    return "".join(ln + "\n" for ln in keep), len(found)
+
+
+def prefilter_candidates(store: Store, question: str, runners: list[str], pf: dict) -> list[str]:
+    """Words (`fts.search`, top N) and tier zero's refused vote (top K), merged.
+    Words alone drop the paraphrase — the measured weakness of the word index —
+    and the vote reads titles and hooks the way the question names them."""
+    try:
+        words = [s for s, _ in fts.search(store, question, limit=pf["prefilter_top"])]
+    except (sqlite3.Error, OSError):
+        words = []              # no index to ask: the vote alone, or the whole index
+    return list(dict.fromkeys(words + list(runners)))
+
+
 def fit(text: str, question: str, budget: int) -> str:
     """Trim a memory to `budget` chars WITHOUT cutting from the top: keep the
     frontmatter block whole (capped at 600 chars), then prefer paragraphs that mention
@@ -139,7 +188,7 @@ def fit(text: str, question: str, budget: int) -> str:
 
 def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
            top: int = 3, chars: int = 6000, total_chars: int | None = None,
-           fastpath_cfg: dict | None = None) -> dict:
+           fastpath_cfg: dict | None = None, recall_cfg: dict | None = None) -> dict:
     """Recall by recognition.
 
     `chars` is the budget for ONE memory, not for the answer: link-walking can return
@@ -149,11 +198,17 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
 
     `fastpath_cfg` is the `[fastpath]` table (`enabled`, `gate`); None means the
     defaults. The reply always says what tier zero did (`fastpath_verdict`, `fastpath_ms`).
+
+    `recall_cfg` is the `[stores.<name>.recall]` table; None reads it from the store.
+    With `prefilter = "fts"` the thinker reads only the candidates' index lines, and
+    `how` carries ` [prefilter fts n=<candidates>…]`. Off, the reply is unchanged.
     """
     t0 = time.time()
     cfg = fastpath_cfg or {}
     fp_ms, fp_verdict, picked, how = None, "disabled", None, ""
     fp: dict = {}
+    pf = prefilter_cfg(store, recall_cfg)
+    on = pf["mode"] != "off"
     if cfg.get("enabled", True):
         # Tier zero: a gated hit IS the pick and the thinker is never asked — which
         # also means a direct question still finds its memory when the thinker is
@@ -161,14 +216,35 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
         # answers first when the question contains a verified shared word.
         fp = fastpath.lookup(store, question, top=top,
                              gate=cfg.get("gate", fastpath.DEFAULT_GATE),
-                             cues=cfg.get("cues", True))
+                             cues=cfg.get("cues", True),
+                             **({"runners_up": pf["prefilter_votes"]} if on else {}))
         fp_ms, fp_verdict = fp["ms"], fp["verdict"]
         if fp["hits"]:
             picked, how = [h["slug"] for h in fp["hits"]], "fastpath"
             if fp.get("cue"):
                 how = "fastpath-cue"
+    mark, pf_out = "", None
     if picked is None:
-        picked = pick_by_meaning(store, thinker, question, top) if thinker else None
+        index = None
+        if on and thinker:
+            cands = prefilter_candidates(store, question, fp.get("runners_up") or [], pf)
+            narrowed, n = narrow_index(store, cands)
+            # Too few candidates is the question the words and the vote both missed:
+            # the whole index is the only safe reading of it.
+            index = narrowed if n >= pf["prefilter_min"] else None
+            mark = f" [prefilter fts n={n}" + ("" if index is not None else " too-few→full")
+            pf_out = {"mode": "fts", "candidates": n, "narrowed": index is not None,
+                      "retried": False, "index_chars": len(index if index is not None
+                                                           else store.index_text())}
+        picked = pick_by_meaning(store, thinker, question, top, index) if thinker else None
+        if picked == [] and index is not None and pf["fallback"]:
+            # "Nothing" from a narrowed index may only mean the right line was cut.
+            # Ask once more with the whole index; a second "nothing" is the answer —
+            # a question this store knows nothing about must still be refused.
+            picked = pick_by_meaning(store, thinker, question, top)
+            mark += " retried-full"
+            pf_out["retried"] = True
+        mark += "]" if mark else ""
         if picked is None:
             picked, how = pick_by_words(store, question, top), "words(thinker unreachable)"
         elif not picked:
@@ -178,6 +254,7 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
             how = "meaning→none"
         else:
             how = "meaning"
+        how += mark
     order = store.walk(picked, hops)
     parts, used, included = [], 0, []
     for s in order:
@@ -206,6 +283,7 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
         included = [order[0]]
     ctx = "\n\n".join(parts)
     store.note_read(included, "recall")
+    extra = {"prefilter": pf_out} if pf_out is not None else {}
     return {"store": store.name, "question": question, "how": how, "picked": picked,
             "fastpath_verdict": fp_verdict, "fastpath_ms": fp_ms,
             "fastpath_cue": fp.get("cue"),
@@ -213,4 +291,4 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
             "dropped_for_budget": [s for s in order if s not in included],
             "context": ctx, "chars": len(ctx), "chars_per_memory": chars,
             "total_chars": total_chars, "tokens_est": estimate(ctx),
-            "elapsed_s": round(time.time() - t0, 2)}
+            "elapsed_s": round(time.time() - t0, 2), **extra}
