@@ -315,6 +315,53 @@ def test_a_forged_intent_cannot_unlink_the_index_or_name_other_still_files(tmp_p
                                          "payload": "payload-0", "sha256": sha}]))
 
 
+def test_unforget_refuses_a_kept_copy_that_is_a_link_out_of_the_store(tmp_path):
+    s = make(tmp_path)
+    assert s.remember_direct("x", "trigger x", "body x")["ok"]
+    assert s.forget("x", "asked")["ok"]
+    outside = tmp_path / "outside.md"
+    outside.write_text("---\nname: x\n---\nsomebody else's secret\n", encoding="utf-8")
+    kept = os.path.join(s.still, "forgotten", "x.md")
+    os.unlink(kept)
+    os.symlink(outside, kept)
+    r = s.unforget("x")
+    assert not r["ok"] and "link" in r["error"]
+    assert not os.path.exists(s.file_of("x")) and os.path.islink(kept)
+    assert [t["op"] for t in tomb_lines(s)] == ["forget"]
+
+
+def test_unforget_refuses_when_the_forgotten_folder_is_a_link(tmp_path):
+    s = make(tmp_path)
+    assert s.remember_direct("x", "trigger x", "body x")["ok"]
+    assert s.forget("x", "asked")["ok"]
+    fdir = os.path.join(s.still, "forgotten")
+    elsewhere = tmp_path / "elsewhere"
+    os.rename(fdir, elsewhere)
+    os.symlink(elsewhere, fdir)
+    assert not s.unforget("x")["ok"]
+    assert not os.path.exists(s.file_of("x"))
+    # and forget will not keep a new copy through it either
+    assert s.remember_direct("y", "trigger y", "body y")["ok"]
+    r = s.forget("y", "asked")
+    assert not r["ok"] and "link" in r["error"] and os.path.exists(s.file_of("y"))
+
+
+def test_forget_refuses_to_write_its_copy_over_a_link(tmp_path):
+    s = make(tmp_path)
+    assert s.remember_direct("y", "trigger y", "body y")["ok"]
+    os.makedirs(os.path.join(s.still, "forgotten"))
+    planted = os.path.join(s.still, "forgotten", "y.md")
+    os.symlink(tmp_path / "nowhere.md", planted)                 # dangling
+    before = s.index_text()
+    r = s.forget("y", "asked")
+    assert not r["ok"] and "link" in r["error"]
+    assert os.path.islink(planted) and not (tmp_path / "nowhere.md").exists()
+    assert os.path.exists(s.file_of("y")) and s.index_text() == before
+    assert tomb_lines(s) == []
+    dry = Store(name="t", path=s.path).forget("y", "asked")
+    assert dry["applied"] is False and any("link" in w for w in dry["would_refuse"])
+
+
 def test_prose_that_merely_names_the_file_is_not_an_entry(tmp_path):
     s = make(tmp_path)
     assert s.remember_direct("x", "trigger x", "body")["ok"]

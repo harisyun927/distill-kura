@@ -983,15 +983,24 @@ class Store:
                 out.append(s)
         return out
 
-    def _forgotten_name(self, slug: str) -> str:
-        """Where `forget` would keep the copy: `_still/forgotten/<slug>.md`, or a stamped
-        name when that one is taken, so a copy never overwrites an earlier one."""
+    def _forgotten_name(self, slug: str) -> tuple[str | None, str | None]:
+        """Where `forget` would keep the copy → (name, None), or (None, why not).
+        `_still/forgotten/<slug>.md`, or a stamped name when that one is taken, so a copy
+        never overwrites an earlier one. A link where the copy would go — the folder or
+        the name itself, dangling or not — is refused, never written through: nothing
+        this store writes there is a link, so one is somebody else's doing."""
+        fdir = os.path.join(self.path, FORGOTTEN)
+        if os.path.islink(fdir) or not contained(self.path, fdir):
+            return None, f"{FORGOTTEN}/ is a link or leaves the store; refusing to keep " \
+                         f"a copy through it"
         kept = f"{FORGOTTEN}/{slug}.md"
         stamp, n = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), 1
-        while os.path.exists(os.path.join(self.path, kept)):
+        while os.path.lexists(os.path.join(self.path, kept)):
+            if os.path.islink(os.path.join(self.path, kept)):
+                return None, f"{kept!r} is already a link; refusing to write the copy over it"
             n += 1
             kept = f"{FORGOTTEN}/{slug}.{stamp}{'' if n == 2 else f'-{n}'}.md"
-        return kept
+        return kept, None
 
     def forget(self, slug: str, reason: str, by: str = "unknown") -> dict:
         """Take ONE memory out of the store because a person said to erase it — or, by
@@ -1033,8 +1042,11 @@ class Store:
             refusals.append(f"{s!r} sits on a grouped index line with no separator to cut "
                             f"at; edit that line by hand first: {dropped[0]!r}")
             dropped = []
+        kept, why = self._forgotten_name(s)
+        if why:
+            refusals.append(why)
         return {**base, "ok": True, "already": False, "would_move": f"{s}.md",
-                "would_keep_as": self._forgotten_name(s), "index_lines": dropped,
+                "would_keep_as": kept, "index_lines": dropped,
                 "index_edits": edits, "grouped": bool(edits),
                 "linked_from": self._linked_from(s), "would_refuse": refusals}
 
@@ -1081,7 +1093,9 @@ class Store:
                 data = f.read()
             text = data.decode("utf-8", errors="ignore")
             fm = self._frontmatter_of(text)
-            kept = self._forgotten_name(s)
+            kept, why = self._forgotten_name(s)
+            if why:
+                return {"ok": False, "error": why}
             title = next((t for t, sl in LINK.findall(self._uncommented(cur)) if sl == s), "")
             rec = {"v": 1, "op": "forget", "slug": s, "title": title,
                    "description": fm.get("description", ""),
@@ -1118,6 +1132,15 @@ class Store:
                 return missing
             kept = str(rec.get("kept_as") or "")
             src = os.path.join(self.path, kept)
+            if _FORGOTTEN_FILE.match(kept) and (
+                    os.path.islink(src) or os.path.islink(os.path.dirname(src))
+                    or not contained(self.path, src)):
+                # `forget` never leaves a link here. Reading through one would take a
+                # file from outside the store in as this memory — the read every other
+                # door refuses by `contained()`.
+                return {"ok": False, "applied": False,
+                        "error": f"the forgotten copy {kept!r} is a link or leaves the "
+                                 f"store; refusing to restore through it"}
             if not _FORGOTTEN_FILE.match(kept) or not os.path.isfile(src):
                 return {"ok": False, "applied": False,
                         "error": f"the forgotten copy {kept!r} is not there"}
