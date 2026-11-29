@@ -223,7 +223,7 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
             picked, how = [h["slug"] for h in fp["hits"]], "fastpath"
             if fp.get("cue"):
                 how = "fastpath-cue"
-    mark, pf_out = "", None
+    mark, pf_out, calls = "", None, 0
     if picked is None:
         index = None
         if on and thinker:
@@ -237,11 +237,13 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
                       "retried": False, "index_chars": len(index if index is not None
                                                            else store.index_text())}
         picked = pick_by_meaning(store, thinker, question, top, index) if thinker else None
+        calls += picked is not None
         if picked == [] and index is not None and pf["fallback"]:
             # "Nothing" from a narrowed index may only mean the right line was cut.
             # Ask once more with the whole index; a second "nothing" is the answer —
             # a question this store knows nothing about must still be refused.
             picked = pick_by_meaning(store, thinker, question, top)
+            calls += picked is not None
             mark += " retried-full"
             pf_out["retried"] = True
         mark += "]" if mark else ""
@@ -283,7 +285,10 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
         included = [order[0]]
     ctx = "\n\n".join(parts)
     store.note_read(included, "recall")
-    extra = {"prefilter": pf_out} if pf_out is not None else {}
+    # `thinker_calls` = asks that reached the thinker and got an answer (an unreachable
+    # one is not a call; fastpath is 0). Only with the prefilter on: off, the reply is
+    # byte-for-byte the old one and `how` alone says it.
+    extra = ({"prefilter": pf_out, "thinker_calls": calls} if pf_out is not None else {})
     return {"store": store.name, "question": question, "how": how, "picked": picked,
             "fastpath_verdict": fp_verdict, "fastpath_ms": fp_ms,
             "fastpath_cue": fp.get("cue"),
