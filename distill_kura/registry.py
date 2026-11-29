@@ -136,6 +136,12 @@ _MODEL_TYPES = {"url": str, "model": str, "api_key_env": str, "timeout": (int, f
 # request extra so a report can say whether 1.00 or 1.05 was actually tested.
 _BENCH_WRITER_TYPES = {"name": str, **_MODEL_TYPES, "rep": (int, float)}
 _BENCH_WRITER_REQUIRED = ("name", "url", "model")
+# [stores.<name>] forget_policy (life-meta#1447 PR-J): whether `kura forget` really
+# moves a memory. Absent → "dry-run", which modifies nothing; only "apply" moves, and
+# any other word is read as the dry run too (store.py FORGET_*). The store's owner
+# writes it; nothing in this code turns it on.
+STORE_KEYS.add("forget_policy")
+_TYPES["forget_policy"] = str
 
 
 def _check_models(where: str, cfg) -> None:

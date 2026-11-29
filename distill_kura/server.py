@@ -10,7 +10,9 @@ as you configure and a client can switch modes per request:
     POST /annotate          {"slug","tags","belongs_because","keep","may_fade","store"}
                             merge onto an existing memory — the direct door
     POST /forget            {"slug","reason","store"}  erase one memory a person asked
-                            to erase — the direct door; moved aside, never destroyed
+                            to erase — a dry run ("applied": false) unless the store
+                            sets forget_policy = "apply"; then the direct door, moved
+                            aside, never destroyed
     GET  /index             ?store=maker
     GET  /doctor            ?store=maker          (?all=1 → every store at once)
     GET  /memory/<slug>     ?store=maker

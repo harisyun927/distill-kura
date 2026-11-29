@@ -10,6 +10,8 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from distill_kura import cli                    # noqa: E402
@@ -26,9 +28,11 @@ def test_cli_forget_then_unforget(tmp_path, capsys):
     s.init_files()
     s.remember("cooling", "how the ssd stays cool", "the fans went in first")
     cfg = tmp_path / "kura.toml"
-    cfg.write_text(f'default = "m"\n[stores.m]\npath = "{s.path}"\n', encoding="utf-8")
+    cfg.write_text(f'default = "m"\n[stores.m]\npath = "{s.path}"\n'
+                   f'forget_policy = "apply"\n', encoding="utf-8")
     assert cli.main(["-c", str(cfg), "forget", "cooling", "--reason", "asked"]) == 0
-    assert json.loads(capsys.readouterr().out)["kept_as"] == "_still/forgotten/cooling.md"
+    out = json.loads(capsys.readouterr().out)
+    assert out["kept_as"] == "_still/forgotten/cooling.md" and out["applied"] is True
     assert not os.path.exists(s.file_of("cooling"))
     assert cli.main(["-c", str(cfg), "forget", "nobody", "--reason", "asked"]) == 1
     capsys.readouterr()
@@ -37,8 +41,33 @@ def test_cli_forget_then_unforget(tmp_path, capsys):
     assert s.live_tombstones() == []
 
 
+def test_a_store_without_forget_policy_only_dry_runs_from_the_cli(tmp_path, capsys):
+    s = Store(name="m", path=str(tmp_path / "m"), label="m")
+    s.init_files()
+    s.remember("cooling", "how the ssd stays cool", "the fans went in first")
+    cfg = tmp_path / "kura.toml"
+    cfg.write_text(f'default = "m"\n[stores.m]\npath = "{s.path}"\n', encoding="utf-8")
+    assert Registry.load(str(cfg)).store("m").forget_policy == "dry-run"
+    assert cli.main(["-c", str(cfg), "forget", "cooling", "--reason", "asked"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["applied"] is False and out["would_move"] == "cooling.md"
+    assert os.path.exists(s.file_of("cooling"))
+    assert not os.path.exists(os.path.join(s.still, "tombstones.jsonl"))
+
+
+def test_forget_policy_must_be_a_string_in_kura_toml(tmp_path):
+    cfg = tmp_path / "kura.toml"
+    cfg.write_text(f'[stores.m]\npath = "{tmp_path / "m"}"\nforget_policy = true\n',
+                   encoding="utf-8")
+    with pytest.raises(ValueError, match="forget_policy"):
+        Registry.load(str(cfg))
+    cfg.write_text(f'[stores.m]\npath = "{tmp_path / "m"}"\nforget_policy = "apply"\n',
+                   encoding="utf-8")
+    assert Registry.load(str(cfg)).store("m").forget_policy == "apply"
+
+
 def test_http_forget_is_the_direct_door(tmp_path):
-    s = Store(name="s", path=str(tmp_path / "s"), label="s")
+    s = Store(name="s", path=str(tmp_path / "s"), label="s", forget_policy="apply")
     s.init_files()
     s.remember("cooling", "how the ssd stays cool", "the fans went in first")
     reg = Registry(stores={"s": s}, modes={}, models=Models.from_config({}), default="s")
@@ -57,7 +86,7 @@ def test_http_forget_is_the_direct_door(tmp_path):
 
     try:
         code, d = post({"slug": "cooling", "reason": "asked", "via": "mcp"})
-        assert code == 200 and d["ok"]
+        assert code == 200 and d["ok"] and d["applied"] is True
         assert s.live_tombstones()[0]["by"] == "http:mcp"
         code, d = post({"slug": "cooling-x", "reason": "asked"})
         assert code == 403 and not d["ok"]
@@ -86,6 +115,7 @@ def test_writable_bridge_offers_kura_forget_with_its_warning():
         (tool,) = [t for t in out[1]["result"]["tools"] if t["name"] == "kura_forget"]
         assert "ONLY when the human has explicitly" in tool["description"]
         assert "Never call it on your own judgement" in tool["description"]
+        assert "only a trial run that changes nothing" in tool["description"]
         assert out[2]["result"]["isError"] is False
         assert any(c.startswith("POST /forget") for c in FakeKura.calls)
     finally:

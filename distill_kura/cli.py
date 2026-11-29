@@ -6,7 +6,8 @@
     kura glance <slug> [-s eq]        confirm one exact memory for ~150 tokens
     kura remember slug "desc" [-]     write one fact (body on stdin with `-`)
     kura annotate slug --tag landmine add tags / the three sentences to one memory
-    kura forget slug --reason "..."   erase one memory a person asked to erase (undoable)
+    kura forget slug --reason "..."   what erasing one memory would do; erases (undoably) only
+                                      where the store sets forget_policy = "apply"
     kura unforget slug                bring a forgotten memory back
     kura profile show|draft|apply     the wide room's learned profile (draft → read → apply by hand)
     kura tend [-s eq]                 the watcher: quiet hours — drain → distil → weave → trail → pay-forward → tidy
@@ -214,8 +215,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("slug")
     _annotation_args(p)
 
-    p = sub.add_parser("forget", help="erase ONE memory because a person asked to — "
-                                      "moved to _still/forgotten/, undone by unforget")
+    p = sub.add_parser("forget", help="erase ONE memory because a person asked to — a dry "
+                                      "run that changes nothing (\"applied\": false) unless "
+                                      "the store sets forget_policy = \"apply\"; then moved "
+                                      "to _still/forgotten/, undone by unforget")
     p.add_argument("slug")
     p.add_argument("--reason", required=True, help="why; kept in _still/tombstones.jsonl")
 

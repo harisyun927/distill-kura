@@ -79,6 +79,12 @@ _FORGOTTEN_FILE = re.compile(r"^_still/forgotten/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?
 # The separators a grouped index line puts between its links; only these are removed
 # together with a forgotten link, so no prose around the links is ever eaten.
 _GROUP_SEP = r"\s*[/／、,，・|]\s*"
+# Whether `forget` really moves anything, per store (`forget_policy` in kura.toml).
+# AGENTS.md: "The first forgetting pass will be a dry run that modifies nothing." So the
+# default is the dry run, and so is every value this code does not know: only the exact
+# word "apply", written by the store's owner, lets `forget` touch a file.
+FORGET_DRY_RUN = "dry-run"
+FORGET_APPLY = "apply"
 
 
 def fingerprint_text(text: str) -> str:
@@ -205,6 +211,7 @@ class Store:
     model_profile: str | None = None    # which [model_profiles.<name>] this store may use
     persona: str | None = None          # path to persona.json (defaults to <path>/persona.json)
     charter: str | None = None          # path to charter.md  (defaults to <path>/charter.md)
+    forget_policy: str = FORGET_DRY_RUN  # "apply" alone lets `forget` move a memory
     extra: dict = field(default_factory=dict)
 
     # ── paths ────────────────────────────────────────────────────────────
@@ -927,17 +934,18 @@ class Store:
             old += b"\n"
         return old + json.dumps(rec, ensure_ascii=False).encode("utf-8") + b"\n"
 
-    def _index_without(self, text: str, slug: str) -> tuple[str | None, list[str], bool]:
+    def _index_without(self, text: str, slug: str) -> tuple[str | None, list[str], list[dict]]:
         """The index with every entry of `slug` taken out → (new text, the whole lines
-        dropped, whether a grouped line was edited). A line that points only at `slug`
-        is dropped whole; on a grouped line just the link and ONE separator between it
-        and a neighbouring link go. A grouped line with no such separator cannot be
-        edited without guessing → (None, [], False): the caller refuses."""
+        dropped, {"before","after"} for each grouped line edited). A line that points
+        only at `slug` is dropped whole; on a grouped line just the link and ONE
+        separator between it and a neighbouring link go. A grouped line with no such
+        separator cannot be edited without guessing → (None, [that line], []): the
+        caller refuses."""
         link = rf"\[[^\]]+\]\({re.escape(slug)}\.md\)"
         commented = self._commented_lines(text)
         out: list[str] = []
         dropped: list[str] = []
-        grouped = False
+        edits: list[dict] = []
         for i, l in enumerate(text.splitlines()):
             if i in commented or not re.search(link, l):
                 out.append(l)
@@ -946,21 +954,92 @@ class Store:
             if all(t == slug for t in targets):
                 dropped.append(l)
                 continue
+            before = l
             while re.search(link, l):
                 l2, n = re.subn(rf"(?<=\.md\)){_GROUP_SEP}{link}", "", l, count=1)
                 if not n:
                     l2, n = re.subn(rf"{link}{_GROUP_SEP}(?=\[)", "", l, count=1)
                 if not n:
-                    return None, [], False
+                    return None, [before], []
                 l = l2
-            grouped = True
+            edits.append({"before": before, "after": l})
             out.append(l)
-        if not dropped and not grouped:
-            return text, [], False
-        return "\n".join(out) + "\n", dropped, grouped
+        if not dropped and not edits:
+            return text, [], []
+        return "\n".join(out) + "\n", dropped, edits
+
+    def _linked_from(self, slug: str) -> list[str]:
+        """The memories whose text carries `[[slug]]` — left as they are by `forget`,
+        and named in its dry run so a person sees what would point at nothing."""
+        out = []
+        for s in self.slugs():
+            if s == slug:
+                continue
+            try:
+                text = open(self.file_of(s), encoding="utf-8", errors="ignore").read()
+            except OSError:
+                continue
+            if slug in self.links_of(text):
+                out.append(s)
+        return out
+
+    def _forgotten_name(self, slug: str) -> str:
+        """Where `forget` would keep the copy: `_still/forgotten/<slug>.md`, or a stamped
+        name when that one is taken, so a copy never overwrites an earlier one."""
+        kept = f"{FORGOTTEN}/{slug}.md"
+        stamp, n = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), 1
+        while os.path.exists(os.path.join(self.path, kept)):
+            n += 1
+            kept = f"{FORGOTTEN}/{slug}.{stamp}{'' if n == 2 else f'-{n}'}.md"
+        return kept
 
     def forget(self, slug: str, reason: str, by: str = "unknown") -> dict:
-        """Take ONE memory out of the store because a person said to erase it.
+        """Take ONE memory out of the store because a person said to erase it — or, by
+        default, only say what that would do.
+
+        Unless this store's `forget_policy` is exactly "apply", this is the dry run
+        AGENTS.md asks the first forgetting pass to be: it modifies nothing, creates
+        nothing (not even `_still/forgotten/`, the ledger or the lock), and runs on a
+        frozen store too. The answer names the file that would move, the index lines
+        that would go (verbatim), the grouped lines that would be edited, the memories
+        whose `[[links]]` would be left pointing at nothing, and every reason applying
+        would be refused. `applied` says which of the two happened."""
+        if self.forget_policy != FORGET_APPLY:
+            return self._forget_dry_run(slug, reason)
+        r = self._forget_apply(slug, reason, by)
+        return {**r, "applied": bool(r.get("changed")), "dry_run": False}
+
+    def _forget_dry_run(self, slug: str, reason: str) -> dict:
+        name = self._clean(slug)
+        base = {"applied": False, "dry_run": True, "forget_policy": self.forget_policy,
+                "slug": name, "changed": False}
+        s = self.resolve_exact(name)
+        if not s:
+            prior = {r["slug"]: r for r in self.live_tombstones()}.get(name)
+            if prior:
+                return {**base, "ok": True, "already": True, "kept_as": prior.get("kept_as")}
+            return {**base, "ok": False, "error": f"no memory named {name!r} in store "
+                                                  f"'{self.name}'"}
+        if not is_memory_file(f"{s}.md"):
+            return {**base, "ok": False, "error": f"{s!r} is not a memory forget can take "
+                                                  f"(study notes are kept by hand)"}
+        refusals = []
+        if (r := self._direct_refused()) or (r := self._substitution_refusal()):
+            refusals.append(r["error"])
+        if not (reason or "").strip():
+            refusals.append("forget needs a reason (it is kept in the tombstone)")
+        new_index, dropped, edits = self._index_without(self.index_text(), s)
+        if new_index is None:
+            refusals.append(f"{s!r} sits on a grouped index line with no separator to cut "
+                            f"at; edit that line by hand first: {dropped[0]!r}")
+            dropped = []
+        return {**base, "ok": True, "already": False, "would_move": f"{s}.md",
+                "would_keep_as": self._forgotten_name(s), "index_lines": dropped,
+                "index_edits": edits, "grouped": bool(edits),
+                "linked_from": self._linked_from(s), "would_refuse": refusals}
+
+    def _forget_apply(self, slug: str, reason: str, by: str) -> dict:
+        """The real move, under `forget_policy = "apply"` only.
 
         Not `retire` (a memory superseded keeps its line and points at its successor):
         a forgotten memory leaves the index and the store's names. It is never
@@ -992,7 +1071,8 @@ class Store:
                 return {"ok": False, "error": f"{s!r} is not a memory forget can take "
                                               f"(study notes are kept by hand)"}
             cur = self.index_text()
-            new_index, dropped, grouped = self._index_without(cur, s)
+            new_index, dropped, edits = self._index_without(cur, s)
+            grouped = bool(edits)
             if new_index is None:
                 return {"ok": False, "error": f"{s!r} sits on a grouped index line with no "
                                               f"separator to cut at; edit that line by hand "
@@ -1001,11 +1081,7 @@ class Store:
                 data = f.read()
             text = data.decode("utf-8", errors="ignore")
             fm = self._frontmatter_of(text)
-            kept = f"{FORGOTTEN}/{s}.md"
-            stamp, n = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), 1
-            while os.path.exists(os.path.join(self.path, kept)):
-                n += 1
-                kept = f"{FORGOTTEN}/{s}.{stamp}{'' if n == 2 else f'-{n}'}.md"
+            kept = self._forgotten_name(s)
             title = next((t for t, sl in LINK.findall(self._uncommented(cur)) if sl == s), "")
             rec = {"v": 1, "op": "forget", "slug": s, "title": title,
                    "description": fm.get("description", ""),
@@ -1026,22 +1102,29 @@ class Store:
     def unforget(self, slug: str, by: str = "unknown") -> dict:
         """Bring a forgotten memory back: file, index entry (the lines `forget` dropped,
         appended at the end; a grouped line gets an own line instead), and an
-        `unforget` line in the ledger — the `forget` line stays, nothing is erased."""
-        if (r := self._direct_refused()) or (r := self._substitution_refusal()):
-            return r
+        `unforget` line in the ledger — the `forget` line stays, nothing is erased.
+        With nothing really forgotten under that name it touches nothing at all — not
+        even the lock — so a dry-run store stays exactly as it was."""
         name = self._clean(slug)
+        missing = {"ok": False, "applied": False,
+                   "error": f"no forgotten memory named {name!r} in store '{self.name}'"}
+        if name not in {r["slug"] for r in self.live_tombstones()}:
+            return missing
+        if (r := self._direct_refused()) or (r := self._substitution_refusal()):
+            return {**r, "applied": False}
         with self._locked():
             rec = {r["slug"]: r for r in self.live_tombstones()}.get(name)
             if not rec:
-                return {"ok": False, "error": f"no forgotten memory named {name!r} in store "
-                                              f"'{self.name}'"}
+                return missing
             kept = str(rec.get("kept_as") or "")
             src = os.path.join(self.path, kept)
             if not _FORGOTTEN_FILE.match(kept) or not os.path.isfile(src):
-                return {"ok": False, "error": f"the forgotten copy {kept!r} is not there"}
+                return {"ok": False, "applied": False,
+                        "error": f"the forgotten copy {kept!r} is not there"}
             if os.path.exists(self.file_of(name)):
-                return {"ok": False, "error": f"a memory named {name!r} exists again; "
-                                              f"restoring would overwrite it"}
+                return {"ok": False, "applied": False,
+                        "error": f"a memory named {name!r} exists again; "
+                                 f"restoring would overwrite it"}
             with open(src, "rb") as f:
                 data = f.read()
             cur = self.index_text()
@@ -1061,7 +1144,7 @@ class Store:
             self._commit(name, "unforget", targets, ordered=True)
             self._titles = None
             self._slugs_cache = None
-            return {"ok": True, "slug": name, "restored_from": kept}
+            return {"ok": True, "applied": True, "slug": name, "restored_from": kept}
 
     def annotate_direct(self, slug: str, tags=None, annotations: dict | None = None) -> dict:
         if (r := self._direct_refused()):

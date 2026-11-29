@@ -250,7 +250,10 @@ TOOLS: list[dict] = [
             f"Erase ONE memory from {LABEL}. Call it ONLY when the human has explicitly "
             "said to delete or forget that memory. Never call it on your own judgement — "
             "not to tidy up, not because a memory looks outdated or wrong. The memory is "
-            "moved aside, not destroyed; a person can restore it with `kura unforget`."),
+            "moved aside, not destroyed; a person can restore it with `kura unforget`. "
+            "By default this is only a trial run that changes nothing: the answer says "
+            "what WOULD move and carries \"applied\": false. It really moves the memory "
+            "only in a store whose owner set forget_policy = \"apply\"."),
         "inputSchema": {
             "type": "object",
             "properties": {
