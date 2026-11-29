@@ -182,3 +182,106 @@ def test_ties_in_the_rounded_score_are_ordered_by_the_real_score(tmp_path):
         fts._match = orig
         con.close()
     assert [k for k, _ in hits] == ["b", "a"]
+
+
+def tree(root):
+    """Every file and folder under the store: path → (kind, size, mtime_ns, bytes)."""
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            p = os.path.join(dirpath, name)
+            st = os.lstat(p)
+            body = None
+            if os.path.isfile(p):
+                with open(p, "rb") as f:
+                    body = f.read()
+            out[os.path.relpath(p, root)] = (os.path.isdir(p), st.st_size, st.st_mtime_ns, body)
+    st = os.lstat(root)
+    out["."] = (True, st.st_size, st.st_mtime_ns, None)
+    return out
+
+
+def test_a_frozen_store_keeps_an_index_missing_a_table(tmp_path):
+    """Built, `tri` dropped, frozen: the answer comes from memory, the file stays."""
+    s = a_store(tmp_path)
+    fts.search(s, "ssd")
+    con = sqlite3.connect(fts.path_of(s))
+    con.execute("DROP TABLE tri")
+    con.commit()
+    con.close()
+    s.write_policy = "frozen"
+    before = tree(s.path)
+    assert slugs(fts.search(s, "ssd tier"))[0] == "ssd-tier-mission"
+    assert os.path.exists(fts.path_of(s))
+    assert tree(s.path) == before
+
+
+def _no_index(s):
+    os.remove(fts.path_of(s))
+
+
+def _no_still(s):
+    shutil.rmtree(s.still)
+
+
+def _stale(s):
+    s.remember("late-pour", "poured after the index was built", "zeppelinword body")
+
+
+def _torn(s):
+    with open(fts.path_of(s), "wb") as f:
+        f.write(b"this is not a database" * 100)
+
+
+def _empty_file(s):
+    open(fts.path_of(s), "wb").close()
+
+
+def _drop(table):
+    def go(s):
+        con = sqlite3.connect(fts.path_of(s))
+        con.execute(f"DROP TABLE {table}")
+        con.commit()
+        con.close()
+    go.__name__ = f"_drop_{table}"
+    return go
+
+
+def _foreign(s):
+    os.remove(fts.path_of(s))
+    con = sqlite3.connect(fts.path_of(s))
+    con.execute("CREATE TABLE other(x)")
+    con.commit()
+    con.close()
+
+
+def _wal(s):
+    con = sqlite3.connect(fts.path_of(s))
+    con.execute("PRAGMA journal_mode=WAL")
+    con.close()
+
+
+def _current(s):
+    pass
+
+
+def test_nothing_on_a_frozen_store_changes_a_byte(tmp_path):
+    """Every state the index can be in, every public door: the folder is identical after."""
+    states = [_current, _no_index, _no_still, _stale, _torn, _empty_file,
+              _drop("tri"), _drop("short"), _drop("meta"), _foreign, _wal]
+    for i, damage in enumerate(states):
+        s = a_store(tmp_path, f"s{i}")
+        fts.search(s, "ssd")                    # an index as a direct store leaves it
+        damage(s)
+        s.write_policy = "frozen"
+        before = tree(s.path)
+        for q in ("ssd tier", "索引", "蔵の索引を作り直す", "cooling fans", "nothing-shares-this"):
+            fts.search(s, q)
+        assert slugs(fts.search(s, "ssd tier"))[0] == "ssd-tier-mission", damage.__name__
+        try:
+            fts.build(s)
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError(f"build ran on a frozen store ({damage.__name__})")
+        assert tree(s.path) == before, damage.__name__

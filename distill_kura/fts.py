@@ -104,13 +104,16 @@ def _fresh(con: sqlite3.Connection, stamp: list) -> bool:
     return got.get("stamp") == json.dumps(stamp) and got.get("version") == str(VERSION)
 
 
-def _open_ro(path: str, stamp: list) -> sqlite3.Connection | None:
-    """The index on disk if it is there, readable and current; otherwise None."""
+def _open_ro(path: str, stamp: list, frozen: bool = False) -> sqlite3.Connection | None:
+    """The index on disk if it is there, readable and current; otherwise None.
+    Read-only either way; on a frozen store also `immutable`, so SQLite takes no lock
+    and makes no `-journal` / `-wal` / `-shm` beside the file, whatever the file is."""
     if not os.path.exists(path):
         return None
     con = None
     try:
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
+        uri = f"file:{path}?mode=ro" + ("&immutable=1" if frozen else "")
+        con = sqlite3.connect(uri, uri=True, check_same_thread=False)
         if _fresh(con, stamp):
             return con
     except sqlite3.Error:
@@ -120,11 +123,30 @@ def _open_ro(path: str, stamp: list) -> sqlite3.Connection | None:
     return None
 
 
+# ── the one door into the store folder ───────────────────────────────────
+# Everything this module does to the store directory that is not a read goes
+# through `_writable` first: making `_still`, the temp file, the rename, removing a
+# damaged index. Only `build` and `_discard` do any of that, and both start here,
+# so "would this run on a frozen store?" has one answer in one place.
+
+def _writable(store: Store) -> None:
+    if store.write_policy == FROZEN:
+        raise PermissionError(f"store {store.name!r} is frozen")
+
+
+def _discard(store: Store) -> None:
+    """Remove a damaged index so the next ask rebuilds it. Never on a frozen store."""
+    _writable(store)
+    try:
+        os.remove(path_of(store))
+    except FileNotFoundError:
+        pass
+
+
 def build(store: Store) -> str:
     """Write a fresh index for the store and return its path. Built aside, renamed in.
     A frozen store is never written to: the answer then lives in memory (`_connect`)."""
-    if store.write_policy == FROZEN:
-        raise PermissionError("store is frozen")
+    _writable(store)
     stamp = list(fastpath._stamp(store))       # BEFORE reading: a pour mid-build re-stales it
     target = path_of(store)
     os.makedirs(store.still, exist_ok=True)
@@ -142,27 +164,36 @@ def build(store: Store) -> str:
     return target
 
 
-def _connect(store: Store) -> sqlite3.Connection:
+def _connect(store: Store, disk: bool = True) -> sqlite3.Connection:
+    """An index to ask: the file if it is current, else a fresh build, else one held in
+    memory. `disk=False` skips the file altogether (it was found damaged and could
+    not be removed). A frozen store is only ever read: `build` refuses it at its door."""
     stamp = list(fastpath._stamp(store))
+    if not disk:
+        return _in_memory(store, stamp)
+    frozen = store.write_policy == FROZEN
     path = path_of(store)
-    con = _open_ro(path, stamp)
+    con = _open_ro(path, stamp, frozen)
     if con is not None:
         return con
     with _LOCK:                                 # two threads must not both pay the build
-        con = _open_ro(path, stamp)
+        con = _open_ro(path, stamp, frozen)
         if con is not None:
             return con
-        con = None
-        if store.write_policy != FROZEN:        # frozen: no folder, no file; answer in memory
-            try:
-                build(store)
-                con = _open_ro(path, stamp)
-            except (OSError, sqlite3.Error):
-                con = None
-        if con is None:         # `_still` not writable, or the store moved again mid-build:
-            con = sqlite3.connect(":memory:", check_same_thread=False)   # answer anyway
-            _fill(con, store, stamp)
+        try:
+            build(store)                        # frozen: PermissionError, nothing touched
+            con = _open_ro(path, stamp, frozen)
+        except (OSError, sqlite3.Error):
+            con = None
+        if con is None:         # frozen, `_still` not writable, or the store moved mid-build:
+            con = _in_memory(store, stamp)      # answer anyway
         return con
+
+
+def _in_memory(store: Store, stamp: list) -> sqlite3.Connection:
+    con = sqlite3.connect(":memory:", check_same_thread=False)
+    _fill(con, store, stamp)
+    return con
 
 
 # ── asking ───────────────────────────────────────────────────────────────
@@ -226,8 +257,9 @@ def search(store: Store, query: str, limit: int = 20) -> list[tuple[str, float]]
     long_t, short_t, long_or, short_or = _plan(query)
     if limit <= 0 or not (long_or or short_or) or not os.path.isdir(store.path):
         return []
+    disk = True
     for attempt in (0, 1):
-        con = _connect(store)
+        con = _connect(store, disk)
         try:
             hits = _ranked(con, long_t, short_t, "AND")
             seen = {s for s, _ in hits}
@@ -238,9 +270,9 @@ def search(store: Store, query: str, limit: int = 20) -> list[tuple[str, float]]
             if attempt:
                 raise
             try:                    # readable meta, torn pages: drop it and build again
-                os.remove(path_of(store))
-            except OSError:
-                pass
+                _discard(store)
+            except OSError:         # frozen, or it would not go: leave it, ask in memory
+                disk = False
         finally:
             con.close()
     return []
