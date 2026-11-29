@@ -940,17 +940,34 @@ class Store:
         only at `slug` is dropped whole; on a grouped line just the link and ONE
         separator between it and a neighbouring link go. A grouped line with no such
         separator cannot be edited without guessing → (None, [that line], []): the
-        caller refuses."""
+        caller refuses.
+
+        Links are judged on the line as a reader sees it, comments blanked out: a link
+        only inside `<!-- -->` is not an entry and its line stays; a live link on a line
+        that also carries a comment IS one. Such a line is dropped whole when the
+        comment opens and closes on it (it goes into the dropped lines verbatim, so
+        `unforget` puts it back as it was); a grouped edit there, or a comment running
+        on from another line, would mean guessing → refused like the no-separator
+        case, never kept silently while forget says it is done."""
         link = rf"\[[^\]]+\]\({re.escape(slug)}\.md\)"
-        commented = self._commented_lines(text)
+        # Blank every comment character but the line breaks, so line i of `shown` is
+        # line i of `text` with only its comments hidden.
+        shown = re.sub(r"<!--.*?-->",
+                       lambda m: re.sub(r"[^\n\r\v\f\x1c\x1d\x1e\x85  ]", " ",
+                                        m.group()),
+                       text, flags=re.S).splitlines()
         out: list[str] = []
         dropped: list[str] = []
         edits: list[dict] = []
         for i, l in enumerate(text.splitlines()):
-            if i in commented or not re.search(link, l):
+            if not re.search(link, shown[i]):
                 out.append(l)
                 continue
-            targets = LINK_TARGET.findall(l)
+            targets = LINK_TARGET.findall(shown[i])
+            if shown[i] != l:
+                rest = re.sub(r"<!--.*?-->", "", l)
+                if "<!--" in rest or "-->" in rest or not all(t == slug for t in targets):
+                    return None, [l], []
             if all(t == slug for t in targets):
                 dropped.append(l)
                 continue
@@ -1039,8 +1056,9 @@ class Store:
             refusals.append("forget needs a reason (it is kept in the tombstone)")
         new_index, dropped, edits = self._index_without(self.index_text(), s)
         if new_index is None:
-            refusals.append(f"{s!r} sits on a grouped index line with no separator to cut "
-                            f"at; edit that line by hand first: {dropped[0]!r}")
+            refusals.append(f"{s!r} sits on an index line forget cannot cut without "
+                            f"guessing (grouped with no separator, or sharing an HTML "
+                            f"comment); edit that line by hand first: {dropped[0]!r}")
             dropped = []
         kept, why = self._forgotten_name(s)
         if why:
@@ -1086,9 +1104,10 @@ class Store:
             new_index, dropped, edits = self._index_without(cur, s)
             grouped = bool(edits)
             if new_index is None:
-                return {"ok": False, "error": f"{s!r} sits on a grouped index line with no "
-                                              f"separator to cut at; edit that line by hand "
-                                              f"first"}
+                return {"ok": False, "error": f"{s!r} sits on an index line forget cannot "
+                                              f"cut without guessing (grouped with no "
+                                              f"separator, or sharing an HTML comment); "
+                                              f"edit that line by hand first: {dropped[0]!r}"}
             with open(self.file_of(s), "rb") as f:
                 data = f.read()
             text = data.decode("utf-8", errors="ignore")

@@ -362,6 +362,45 @@ def test_forget_refuses_to_write_its_copy_over_a_link(tmp_path):
     assert dry["applied"] is False and any("link" in w for w in dry["would_refuse"])
 
 
+def test_a_live_entry_with_a_comment_on_its_line_really_leaves_the_index(tmp_path):
+    s = make(tmp_path)
+    assert s.remember_direct("x", "trigger x", "body x", title="X")["ok"]
+    line = "- [X](x.md) — trigger x <!-- maintained by hand -->"
+    s._write_index("\n".join(l for l in s.index_text().splitlines() if "(x.md)" not in l)
+                   + "\n" + line + "\n")
+    r = s.forget("x", "asked")
+    assert r["ok"] and r["index"] == "removed"
+    assert "x" not in s.known_slugs() and line not in s.index_text()
+    assert tomb_lines(s)[0]["index_lines"] == [line]
+    assert s.unforget("x")["ok"]
+    assert line in s.index_text().splitlines() and "x" in s.known_slugs()
+
+
+def test_a_link_only_inside_a_comment_is_not_an_entry(tmp_path):
+    s = make(tmp_path)
+    assert s.remember_direct("x", "trigger x", "body x", title="X")["ok"]
+    note = "<!-- e.g. - [X](x.md) — what an entry looks like -->"
+    s._write_index(s.index_text() + note + "\n")
+    assert s.forget("x", "asked")["index"] == "removed"
+    assert note in s.index_text().splitlines() and "x" not in s.known_slugs()
+
+
+@pytest.mark.parametrize("line", [
+    "- family — [A](a.md) / [X](x.md) <!-- kept by hand -->",   # grouped + comment
+    "- [X](x.md) — trigger x <!-- a note that runs on",           # comment opens here
+])
+def test_a_commented_line_that_cannot_be_cut_safely_is_refused(tmp_path, line):
+    s = make(tmp_path)
+    for sl in ("a", "x"):
+        assert s.remember_direct(sl, f"trigger {sl}", "body")["ok"]
+    s._write_index("- [A](a.md) — trigger a\n" + line + "\n  and closes here -->\n")
+    before = s.index_text()
+    r = s.forget("x", "asked")
+    assert not r["ok"] and "comment" in r["error"]
+    assert s.index_text() == before and os.path.exists(s.file_of("x"))
+    assert tomb_lines(s) == []
+
+
 def test_prose_that_merely_names_the_file_is_not_an_entry(tmp_path):
     s = make(tmp_path)
     assert s.remember_direct("x", "trigger x", "body")["ok"]
