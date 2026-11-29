@@ -424,3 +424,11 @@ def test_full_counts_the_asked_again_as_two(tmp_path):
 def test_full_off_keeps_the_old_count(tmp_path):
     tr, m = _full(tmp_path, '["freetoken-hybrid"]', {})
     assert tr["first_tool"] == "meaning" and m.calls == 1 and tr["thinker_calls"] == 1
+
+
+def test_full_counts_one_ask_with_the_hint(tmp_path):
+    # "hint" asks once, whatever comes back — the "[]" is the answer, not a retry
+    for i, reply in enumerate(('["freetoken-hybrid"]', "[]")):
+        tr, m = _full(tmp_path / str(i), reply, {"prefilter": "hint"}, CASES[0])
+        assert "[prefilter hint n=" in tr["first_tool"]
+        assert m.calls == 1 and tr["thinker_calls"] == 1

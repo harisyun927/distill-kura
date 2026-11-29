@@ -22,7 +22,7 @@ import sqlite3
 import time
 
 from . import fastpath, fts
-from .store import LINK_TARGET, Store
+from .store import LINK, LINK_TARGET, Store
 from .thinker import Endpoint
 from .tokens import estimate
 
@@ -55,11 +55,16 @@ def pick_prompt(store: Store) -> str:
 
 
 def pick_by_meaning(store: Store, thinker: Endpoint, question: str, top: int,
-                    index: str | None = None) -> list[str] | None:
+                    index: str | None = None, hint: str = "") -> list[str] | None:
     """`index` replaces the store's index in the prompt (the prefilter's narrowed
-    lines); None is the whole index, byte for byte what `pick_prompt` builds."""
+    lines); None is the whole index, byte for byte what `pick_prompt` builds.
+
+    `hint` goes AFTER the question, in the user turn, never into the system prompt:
+    the system prompt stays byte for byte what `warm.py` prefilled, so the warmed
+    cache still serves it. "" (every caller but the hint prefilter) sends the
+    question alone, exactly as before."""
     prompt = pick_prompt(store) if index is None else PICK_SYS.format(label=store.label) + index
-    raw = thinker.ask(prompt, question, max_tokens=500)
+    raw = thinker.ask(prompt, question + hint, max_tokens=500)
     if raw is None:
         return None
     m = re.search(r"\[.*?\]", raw, re.S)
@@ -110,8 +115,16 @@ def pick_by_words(store: Store, question: str, top: int) -> list[str]:
 
 
 # ── prefilter: narrow the index before the thinker reads it ─────────────────
-# `[stores.<name>.recall]`. Off unless a store asks; any value but "fts" is off.
-PREFILTER_MODES = ("off", "fts")
+# `[stores.<name>.recall]`. Off unless a store asks; a value not in PREFILTER_MODES
+# is off here and refused at load (`prefilter_problems`).
+#   "fts"  — the thinker reads only the candidates' index lines. Measured on the shadow
+#            store (48 questions, 2026-11-29): no loss, but SLOWER (median 2.0 s → 5.3 s)
+#            because a narrowed system prompt differs per question, so `warm.py`'s
+#            prefilled whole index cannot serve it — and it evicts that warm prefix.
+#   "hint" — the whole index is sent unchanged (the warm prefix holds) and the
+#            candidates ride after the question as a short advisory list. Same run:
+#            11/15 → 12/15 correct, thinker median 2.04 s → 1.32 s, never asked twice.
+PREFILTER_MODES = ("off", "fts", "hint")
 PREFILTER_DEFAULTS = {"prefilter_top": 20, "prefilter_votes": 10, "prefilter_min": 5}
 # The smallest value each count may take. This one table is the range both readers
 # use: `prefilter_cfg` falls back to the default outside it, and the registry refuses
@@ -120,6 +133,15 @@ PREFILTER_DEFAULTS = {"prefilter_top": 20, "prefilter_votes": 10, "prefilter_min
 # source alone. `prefilter_min = 0` would hand the thinker an EMPTY index when both
 # sources found nothing, so its floor is 1.
 PREFILTER_FLOORS = {"prefilter_top": 0, "prefilter_votes": 0, "prefilter_min": 1}
+# Modes that gather candidates (both read `prefilter_top` and `prefilter_votes`). Only
+# "fts" narrows, so only it reads `prefilter_min` and `prefilter_fallback`; under "hint"
+# those two are read by nothing, and like every key under "off" only their ranges are
+# checked — they are not refused.
+PREFILTER_GATHER = ("fts", "hint")
+# What rides after the question under "hint". Only store strings follow it: each line is
+# a candidate's slug and its index title (`hint_text`), never the question, never a body.
+HINT_HEAD = ("\n\n候補（参考）: 言葉の検索と票で当たりが強かった記憶。参考にすぎない。"
+             "上の索引全体から選んでよい。関係するものが無ければ空の配列を返す。\n")
 
 
 def _count_ok(key: str, v) -> bool:
@@ -128,11 +150,11 @@ def _count_ok(key: str, v) -> bool:
 
 def prefilter_problems(c: dict) -> list[str]:
     """Each setting `prefilter_cfg` would not take as written, named with its value —
-    what the registry refuses at load. Also refuses `prefilter = "fts"` with both
-    sources at 0: nothing could ever be a candidate, so every recall would quietly
-    read the whole index while the operator believes the narrowing is on. With
-    `prefilter = "off"` the other keys are read by nothing and only their ranges are
-    checked."""
+    what the registry refuses at load. Also refuses `prefilter = "fts"` or `"hint"`
+    with both sources at 0: nothing could ever be a candidate, so every recall would
+    quietly read the whole index with no candidates while the operator believes the
+    prefilter is on. With `prefilter = "off"` the other keys are read by nothing and
+    only their ranges are checked."""
     out = []
     if "prefilter" in c and c["prefilter"] not in PREFILTER_MODES:
         out.append(f"prefilter must be one of {list(PREFILTER_MODES)}, got {c['prefilter']!r}")
@@ -141,11 +163,12 @@ def prefilter_problems(c: dict) -> list[str]:
     for k, floor in PREFILTER_FLOORS.items():
         if k in c and not _count_ok(k, c[k]):
             out.append(f"{k} must be an integer >= {floor}, got {c[k]!r}")
-    if (c.get("prefilter") == "fts" and c.get("prefilter_top", PREFILTER_DEFAULTS["prefilter_top"]) == 0
+    if (c.get("prefilter") in PREFILTER_GATHER
+            and c.get("prefilter_top", PREFILTER_DEFAULTS["prefilter_top"]) == 0
             and c.get("prefilter_votes", PREFILTER_DEFAULTS["prefilter_votes"]) == 0):
-        out.append("prefilter_top and prefilter_votes are both 0: with prefilter = 'fts' "
-                   "nothing can be a candidate and every recall reads the whole index. "
-                   "Set one above 0, or prefilter = 'off'")
+        out.append(f"prefilter_top and prefilter_votes are both 0: with prefilter = "
+                   f"{c['prefilter']!r} nothing can be a candidate and every recall reads "
+                   f"the whole index with none. Set one above 0, or prefilter = 'off'")
     return out
 
 
@@ -174,6 +197,22 @@ def narrow_index(store: Store, slugs: list[str]) -> tuple[str, int]:
             keep.append(line)
             found |= hit
     return "".join(ln + "\n" for ln in keep), len(found)
+
+
+def hint_text(store: Store, slugs: list[str]) -> tuple[str, int]:
+    """What `prefilter = "hint"` adds after the question, and how many candidates it
+    names: `HINT_HEAD`, then `- slug — title` per candidate, in candidate order. Only a
+    candidate that is a memory (`slug_set()`) AND has an index line is named, with that
+    line's own title — so every byte after the head is the store's index, never the
+    question, never a memory body. No candidate named → "" (the question goes alone)."""
+    titles: dict[str, str] = {}
+    for line in store._uncommented(store.index_text()).splitlines():   # a title never spans lines
+        for title, slug in LINK.findall(line):
+            titles.setdefault(slug.strip(), title.strip())
+    members = store.slug_set()
+    rows = [f"- {s} — {titles[s]}" for s in dict.fromkeys(slugs)
+            if s in titles and s in members]
+    return (HINT_HEAD + "\n".join(rows) if rows else ""), len(rows)
 
 
 def prefilter_candidates(store: Store, question: str, runners: list[str], pf: dict) -> list[str]:
@@ -235,7 +274,10 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
 
     `recall_cfg` is the `[stores.<name>.recall]` table; None reads it from the store.
     With `prefilter = "fts"` the thinker reads only the candidates' index lines, and
-    `how` carries ` [prefilter fts n=<candidates>…]`. Off, the reply is unchanged.
+    `how` carries ` [prefilter fts n=<candidates>…]`. With `"hint"` it reads the whole
+    index as always and the candidates follow the question (`hint_text`); `how` carries
+    ` [prefilter hint n=<candidates named>]` and it is never asked twice. Off, the reply
+    and every byte the thinker is sent are unchanged.
     """
     t0 = time.time()
     cfg = fastpath_cfg or {}
@@ -259,18 +301,27 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
                 how = "fastpath-cue"
     mark, pf_out, calls = "", None, 0
     if picked is None:
-        index = None
+        index, hint = None, ""
         if on and thinker:
             cands = prefilter_candidates(store, question, fp.get("runners_up") or [], pf)
-            narrowed, n = narrow_index(store, cands)
-            # Too few candidates is the question the words and the vote both missed:
-            # the whole index is the only safe reading of it.
-            index = narrowed if n >= pf["prefilter_min"] else None
-            mark = f" [prefilter fts n={n}" + ("" if index is not None else " too-few→full")
-            pf_out = {"mode": "fts", "candidates": n, "narrowed": index is not None,
-                      "retried": False, "index_chars": len(index if index is not None
-                                                           else store.index_text())}
-        picked = pick_by_meaning(store, thinker, question, top, index) if thinker else None
+            if pf["mode"] == "hint":
+                # The whole index, untouched: `index` stays None, so the retry below
+                # (narrowed nothing) cannot fire — a "nothing" here read everything.
+                hint, n = hint_text(store, cands)
+                mark = f" [prefilter hint n={n}"
+                pf_out = {"mode": "hint", "candidates": n, "narrowed": False,
+                          "retried": False, "index_chars": len(store.index_text()),
+                          "hint_chars": len(hint)}
+            else:
+                narrowed, n = narrow_index(store, cands)
+                # Too few candidates is the question the words and the vote both missed:
+                # the whole index is the only safe reading of it.
+                index = narrowed if n >= pf["prefilter_min"] else None
+                mark = f" [prefilter fts n={n}" + ("" if index is not None else " too-few→full")
+                pf_out = {"mode": "fts", "candidates": n, "narrowed": index is not None,
+                          "retried": False, "index_chars": len(index if index is not None
+                                                               else store.index_text())}
+        picked = pick_by_meaning(store, thinker, question, top, index, hint) if thinker else None
         calls += picked is not None
         if picked == [] and index is not None and pf["fallback"]:
             # "Nothing" from a narrowed index may only mean the right line was cut.
