@@ -151,6 +151,7 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
     defaults. The reply always says what tier zero did (`fastpath_verdict`, `fastpath_ms`).
     """
     t0 = time.time()
+    tm: dict[str, float] = {}          # stage -> seconds; reported, never acted on
     cfg = fastpath_cfg or {}
     fp_ms, fp_verdict, picked, how = None, "disabled", None, ""
     fp: dict = {}
@@ -159,18 +160,27 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
         # also means a direct question still finds its memory when the thinker is
         # down, instead of degrading straight to word overlap. The callsign pre-head
         # answers first when the question contains a verified shared word.
+        t_s = time.perf_counter()
         fp = fastpath.lookup(store, question, top=top,
                              gate=cfg.get("gate", fastpath.DEFAULT_GATE),
                              cues=cfg.get("cues", True))
+        tm["fastpath"] = time.perf_counter() - t_s
         fp_ms, fp_verdict = fp["ms"], fp["verdict"]
         if fp["hits"]:
             picked, how = [h["slug"] for h in fp["hits"]], "fastpath"
             if fp.get("cue"):
                 how = "fastpath-cue"
     if picked is None:
-        picked = pick_by_meaning(store, thinker, question, top) if thinker else None
+        if thinker:
+            t_s = time.perf_counter()
+            picked = pick_by_meaning(store, thinker, question, top)
+            tm["meaning"] = time.perf_counter() - t_s
+        else:
+            picked = None
         if picked is None:
+            t_s = time.perf_counter()
             picked, how = pick_by_words(store, question, top), "words(thinker unreachable)"
+            tm["words"] = time.perf_counter() - t_s
         elif not picked:
             # The thinker read the whole index and named nothing. That is an answer —
             # overriding it with word overlap would hand back look-alikes for a
@@ -178,13 +188,20 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
             how = "meaning→none"
         else:
             how = "meaning"
+    t_s = time.perf_counter()
     order = store.walk(picked, hops)
+    tm["walk"] = time.perf_counter() - t_s
+    tm["fit"] = 0.0
     parts, used, included = [], 0, []
     for s in order:
         room = chars if total_chars is None else min(chars, total_chars - used)
         if room <= 0:
             break                       # the budget is spent; say so rather than trim to nothing
-        piece = f"=== {store.label}: {s} ===\n{fit(store.read(s), question, room)}"
+        text = store.read(s)
+        t_s = time.perf_counter()
+        fitted = fit(text, question, room)
+        tm["fit"] += time.perf_counter() - t_s
+        piece = f"=== {store.label}: {s} ===\n{fitted}"
         # A ceiling that is exceeded by a little is not a ceiling. `fit` keeps a memory's
         # opening whole (cutting from the top loses the frontmatter), so a piece can come
         # back larger than the room it was given — in which case it does not go in at all.
@@ -197,7 +214,10 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
         # A budget too small for even one memory must not answer with silence. Give back
         # the best-ranked one, cut to fit and labelled as cut: a partial memory is an
         # answer, an empty context reads as "nothing is remembered".
-        head = fit(store.read(order[0]), question, max(120, total_chars - 80))
+        text = store.read(order[0])
+        t_s = time.perf_counter()
+        head = fit(text, question, max(120, total_chars - 80))
+        tm["fit"] += time.perf_counter() - t_s
         # The ceiling is on the WHOLE context, header included — the main loop above
         # accounts for it piece by piece, and this branch used to guess a fixed -60
         # margin that a long label + slug walked straight past.
@@ -206,6 +226,7 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
         included = [order[0]]
     ctx = "\n\n".join(parts)
     store.note_read(included, "recall")
+    tm["total"] = time.time() - t0
     return {"store": store.name, "question": question, "how": how, "picked": picked,
             "fastpath_verdict": fp_verdict, "fastpath_ms": fp_ms,
             "fastpath_cue": fp.get("cue"),
@@ -213,4 +234,6 @@ def recall(store: Store, thinker: Endpoint | None, question: str, hops: int = 1,
             "dropped_for_budget": [s for s in order if s not in included],
             "context": ctx, "chars": len(ctx), "chars_per_memory": chars,
             "total_chars": total_chars, "tokens_est": estimate(ctx),
-            "elapsed_s": round(time.time() - t0, 2)}
+            "elapsed_s": round(time.time() - t0, 2),
+            "path": "fastpath" if how.startswith("fastpath") else how.split("(")[0].split("→")[0],
+            "timings": {k: round(v, 3) for k, v in tm.items()}}
