@@ -1126,6 +1126,8 @@ class Store:
             if new_index != cur:
                 targets[INDEX] = new_index.encode("utf-8")
             targets[TOMBSTONES] = self._tombstone_bytes(rec)
+            if (r := self._tx_refusal(targets)):
+                return r
             self._commit(s, "forget", targets, ordered=True)
             self._titles = None
             self._slugs_cache = None
@@ -1137,10 +1139,16 @@ class Store:
         appended at the end; a grouped line gets an own line instead), and an
         `unforget` line in the ledger — the `forget` line stays, nothing is erased.
         With nothing really forgotten under that name it touches nothing at all — not
-        even the lock — so a dry-run store stays exactly as it was."""
+        even the lock — so a dry-run store stays exactly as it was. The ledger is a file
+        a person can edit, so nothing in it is trusted: the name must be one a memory
+        may carry, the copy `_still/forgotten/<that name>…`, and `_tx_refusal` judges
+        every target before anything is written."""
         name = self._clean(slug)
         missing = {"ok": False, "applied": False,
                    "error": f"no forgotten memory named {name!r} in store '{self.name}'"}
+        if not is_memory_file(f"{name}.md"):
+            return {"ok": False, "applied": False,
+                    "error": f"{name!r} is not a name a memory can carry"}
         if name not in {r["slug"] for r in self.live_tombstones()}:
             return missing
         if (r := self._direct_refused()) or (r := self._substitution_refusal()):
@@ -1151,8 +1159,12 @@ class Store:
                 return missing
             kept = str(rec.get("kept_as") or "")
             src = os.path.join(self.path, kept)
-            if _FORGOTTEN_FILE.match(kept) and (
-                    os.path.islink(src) or os.path.islink(os.path.dirname(src))
+            if not (_FORGOTTEN_FILE.match(kept)
+                    and kept[len(FORGOTTEN) + 1:].split(".")[0] == name):
+                return {"ok": False, "applied": False,
+                        "error": f"the forgotten copy {kept!r} is not one forget keeps "
+                                 f"for {name!r}"}
+            if (os.path.islink(src) or os.path.islink(os.path.dirname(src))
                     or not contained(self.path, src)):
                 # `forget` never leaves a link here. Reading through one would take a
                 # file from outside the store in as this memory — the read every other
@@ -1160,19 +1172,23 @@ class Store:
                 return {"ok": False, "applied": False,
                         "error": f"the forgotten copy {kept!r} is a link or leaves the "
                                  f"store; refusing to restore through it"}
-            if not _FORGOTTEN_FILE.match(kept) or not os.path.isfile(src):
+            if not os.path.isfile(src):
                 return {"ok": False, "applied": False,
                         "error": f"the forgotten copy {kept!r} is not there"}
-            if os.path.exists(self.file_of(name)):
+            if os.path.lexists(self.file_of(name)):
                 return {"ok": False, "applied": False,
                         "error": f"a memory named {name!r} exists again; "
                                  f"restoring would overwrite it"}
             with open(src, "rb") as f:
                 data = f.read()
             cur = self.index_text()
-            lines = [l for l in rec.get("index_lines") or [] if isinstance(l, str)] or [
-                self._index_line(rec.get("title") or name, name,
-                                 rec.get("description") or name)]
+            # Only one-line entries for this name go back; anything else is not what
+            # forget dropped, and the fallback line is built from one-line text.
+            lines = [l for l in rec.get("index_lines") or [] if isinstance(l, str)
+                     and l.splitlines() == [l]
+                     and set(LINK_TARGET.findall(self._uncommented(l))) == {name}] or [
+                self._index_line(" ".join(str(rec.get("title") or "").split()) or name, name,
+                                 " ".join(str(rec.get("description") or "").split()) or name)]
             # Already entered = a link TARGET, the way `known_slugs` reads it. A bare
             # `(x.md)` in prose (`作法(x.md)`) is not an entry; trusting it left the
             # restored file out of the index.
@@ -1186,6 +1202,8 @@ class Store:
                 targets[INDEX] = (cur + sep + "\n".join(lines) + "\n").encode("utf-8")
             targets[f"{name}.md"] = data
             targets[kept] = None
+            if (r := self._tx_refusal(targets)):
+                return r
             self._commit(name, "unforget", targets, ordered=True)
             self._titles = None
             self._slugs_cache = None
@@ -1495,6 +1513,28 @@ class Store:
         os.rmdir(txdir)
         self._fsync_dir(self._wal_dir)
 
+    def _bad_target(self, target, delete: bool) -> bool:
+        """A target no honest forget/unforget/replay writes: not the index, the ledger,
+        a memory or a forgotten copy (the same predicate `_write` refuses slugs with);
+        outside the store after links; or the index / ledger to unlink, whose loss no
+        replay could take back."""
+        if not isinstance(target, str) or not (
+                target in (INDEX, TOMBSTONES) or _FORGOTTEN_FILE.match(target)
+                or is_memory_file(target)):
+            return True
+        if not contained(self.path, os.path.join(self.path, target)):
+            return True
+        return delete and target in (INDEX, TOMBSTONES)
+
+    def _tx_refusal(self, targets: dict) -> dict | None:
+        """The gate forget and unforget pass before `_commit`, which applies directly:
+        their names come from a ledger a person can edit. `_write` / `retire` keep
+        their own checks (they also write `_study/` notes this predicate refuses)."""
+        bad = [t for t in targets if self._bad_target(t, targets[t] is None)]
+        return {"ok": False, "applied": False,
+                "error": f"refusing to commit {bad!r}: not a name this store writes, "
+                         f"or outside it"} if bad else None
+
     def _wal_intact(self, txdir: str) -> dict | None:
         """The parsed intent when the transaction is complete and true; None when
         anything fails to check out. The intent is DATA, not authority: a target
@@ -1514,21 +1554,9 @@ class Store:
             if not isinstance(e, dict):
                 return None
             target, payload, sha = e.get("target"), e.get("payload"), e.get("sha256")
-            if not isinstance(target, str):
-                return None
-            # The index or a memory, judged by the same predicate `_write` refuses
-            # slugs with — or forget's two exact `_still/` shapes. Anything else is a
-            # name no honest commit could have written.
-            moved = bool(_FORGOTTEN_FILE.match(target))
-            if not (target in (INDEX, TOMBSTONES) or moved or is_memory_file(target)):
-                return None
-            if not contained(self.path, os.path.join(self.path, target)):
+            if self._bad_target(target, e.get("delete") is True):
                 return None
             if e.get("delete") is True:
-                # Only a memory or a forgotten copy may be unlinked: never the index
-                # or the ledger, whose loss no replay could take back.
-                if target in (INDEX, TOMBSTONES):
-                    return None
                 continue
             if not (isinstance(payload, str) and isinstance(sha, str)):
                 return None

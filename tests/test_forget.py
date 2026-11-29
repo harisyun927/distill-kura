@@ -418,3 +418,66 @@ def test_unforget_puts_the_entry_back_even_when_prose_names_the_file(tmp_path):
     assert s.unforget("x")["ok"]
     assert line in s.index_text().splitlines()
     assert "x" in s.known_slugs() and s.doctor()["not_in_index"] == []
+
+
+# ── the ledger is a file a person can edit: nothing read from it is trusted ──
+def _forge_ledger(s: Store, **fields) -> None:
+    rec = dict(tomb_lines(s)[-1], **fields)
+    with open(os.path.join(s.still, "tombstones.jsonl"), "w", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def test_unforget_never_restores_to_a_name_outside_the_store(tmp_path):
+    """Round 2 P1: a genuine tombstone with only its slug changed to `../escaped`."""
+    s = make(tmp_path)
+    assert s.remember_direct("x", "trigger x", "body x")["ok"]
+    assert s.forget("x", "asked")["ok"]
+    _forge_ledger(s, slug="../escaped")
+    before = snapshot(tmp_path)
+    r = s.unforget("../escaped")
+    assert not r["ok"] and r["applied"] is False
+    assert not (tmp_path / "t" / ".." / "escaped.md").exists()
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("field,value", [
+    ("slug", "../escaped"), ("slug", "/tmp/escaped"), ("slug", "_still/gate.key"),
+    ("slug", "lnk"),
+    ("kept_as", "_still/forgotten/../../outside.md"), ("kept_as", "/etc/passwd"),
+    ("kept_as", "../outside.md"), ("kept_as", "_still/forgotten/other.md"),
+    ("kept_as", "_still/forgotten/lnk.md"),
+    ("from", "../outside.md"),
+    ("index_lines", ["- [X](x.md) — a\n- [Y](../y.md) — b"]),
+])
+def test_every_ledger_field_that_reaches_a_path_is_checked(tmp_path, field, value):
+    """Traversal, absolute paths and links in each field of a forged tombstone: the
+    restore is refused (or, for fields no path is built from, nothing leaves the store
+    and no forged entry enters the index)."""
+    s = make(tmp_path)
+    assert s.remember_direct("x", "trigger x", "body x")["ok"]
+    assert s.remember_direct("other", "trigger o", "body o")["ok"]
+    assert s.forget("other", "asked")["ok"] and s.forget("x", "asked")["ok"]
+    (tmp_path / "outside.md").write_text("---\nname: x\n---\nnot ours\n", encoding="utf-8")
+    os.symlink(tmp_path / "outside.md", os.path.join(s.path, "lnk.md"))
+    os.symlink(tmp_path / "outside.md", os.path.join(s.still, "forgotten", "lnk.md"))
+    _forge_ledger(s, **{field: value})
+    name = value if field == "slug" else "x"
+    outside = {p for p in os.listdir(tmp_path) if p != "t"}
+    r = s.unforget(name)
+    assert {p for p in os.listdir(tmp_path) if p != "t"} == outside
+    assert (tmp_path / "outside.md").read_text(encoding="utf-8").endswith("not ours\n")
+    if field in ("slug", "kept_as"):
+        assert not r["ok"] and r["applied"] is False
+        assert not os.path.exists(s.file_of("x"))
+    else:
+        assert r["ok"] and "body x" in s.read_exact("x")
+        assert "../y.md" not in s.index_text() and "/etc/" not in s.index_text()
+
+
+def test_the_commit_gate_refuses_every_target_before_writing(tmp_path):
+    s = make(tmp_path)
+    for t in ("../escaped.md", "/tmp/escaped.md", "_still/gate.key",
+              "_still/forgotten/../../x.md", "MEMORY.md"):
+        assert s._tx_refusal({t: None if t == "MEMORY.md" else b"x"})
+    assert s._tx_refusal({"x.md": b"x", "MEMORY.md": b"", "_still/tombstones.jsonl": b"",
+                          "_still/forgotten/x.md": None}) is None
