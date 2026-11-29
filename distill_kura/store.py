@@ -1173,7 +1173,10 @@ class Store:
             lines = [l for l in rec.get("index_lines") or [] if isinstance(l, str)] or [
                 self._index_line(rec.get("title") or name, name,
                                  rec.get("description") or name)]
-            if f"({name}.md)" in self._uncommented(cur):
+            # Already entered = a link TARGET, the way `known_slugs` reads it. A bare
+            # `(x.md)` in prose (`作法(x.md)`) is not an entry; trusting it left the
+            # restored file out of the index.
+            if name in LINK_TARGET.findall(self._uncommented(cur)):
                 lines = []
             sep = "" if (not cur or cur.endswith("\n")) else "\n"
             back = {"v": 1, "op": "unforget", "slug": name, "from": kept,

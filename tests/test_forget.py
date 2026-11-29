@@ -407,3 +407,14 @@ def test_prose_that_merely_names_the_file_is_not_an_entry(tmp_path):
     s._write_index(s.index_text() + "- note: see 作法(x.md) for the habit\n")
     assert s.forget("x", "asked")["index"] == "removed"
     assert "- note: see 作法(x.md) for the habit" in s.index_text().splitlines()
+
+
+def test_unforget_puts_the_entry_back_even_when_prose_names_the_file(tmp_path):
+    s = make(tmp_path)
+    assert s.remember_direct("x", "trigger x", "body x", title="X")["ok"]
+    line = next(l for l in s.index_text().splitlines() if "(x.md)" in l)
+    s._write_index(s.index_text() + "- note: see 作法(x.md) for the habit\n")
+    assert s.forget("x", "asked")["ok"]
+    assert s.unforget("x")["ok"]
+    assert line in s.index_text().splitlines()
+    assert "x" in s.known_slugs() and s.doctor()["not_in_index"] == []
