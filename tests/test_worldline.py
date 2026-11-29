@@ -393,3 +393,42 @@ def test_bench_worldline_no_cues_counts_no_cue_direct_hits(tmp_path):
                         trace_path=str(tmp_path / "t.jsonl"), use_cues=False)
     assert r["summary"]["cue_direct_total"] == 0
     assert all(t["cue_hit"] is None for t in r["traces"])
+
+
+# ── full: how many times the thinker was really asked ───────────────────────
+
+def _full(tmp_path, reply, extra, case=CASES[2]):
+    s = build(tmp_path)
+    s.extra["recall"] = extra
+    m = StubModel(reply)
+    tr = wl.run_case(s, case, "full", thinker=m, fastpath_cfg={"enabled": False})
+    return tr, m
+
+
+def test_full_counts_thinker_asks_with_the_prefilter_on(tmp_path):
+    # `how` carries a "[prefilter ...]" mark, so the old exact match on it read 0
+    tr, m = _full(tmp_path, '["freetoken-hybrid"]', {"prefilter": "fts"})
+    assert "[prefilter" in tr["first_tool"]
+    assert m.calls == 1 and tr["thinker_calls"] == 1
+
+
+def test_full_counts_the_asked_again_as_two(tmp_path):
+    # A case the words find (n >= 1), so the index is really narrowed and the "[]"
+    # is asked again. (`prefilter_min = 0` once forced this with NO candidates — an
+    # empty index — which is why the floor is now 1.)
+    tr, m = _full(tmp_path, "[]", {"prefilter": "fts", "prefilter_min": 1}, CASES[0])
+    assert "retried-full" in tr["first_tool"]
+    assert m.calls == 2 and tr["thinker_calls"] == 2
+
+
+def test_full_off_keeps_the_old_count(tmp_path):
+    tr, m = _full(tmp_path, '["freetoken-hybrid"]', {})
+    assert tr["first_tool"] == "meaning" and m.calls == 1 and tr["thinker_calls"] == 1
+
+
+def test_full_counts_one_ask_with_the_hint(tmp_path):
+    # "hint" asks once, whatever comes back — the "[]" is the answer, not a retry
+    for i, reply in enumerate(('["freetoken-hybrid"]', "[]")):
+        tr, m = _full(tmp_path / str(i), reply, {"prefilter": "hint"}, CASES[0])
+        assert "[prefilter hint n=" in tr["first_tool"]
+        assert m.calls == 1 and tr["thinker_calls"] == 1

@@ -282,7 +282,10 @@ def run_case(store: Store, case: dict, routing: str, thinker: Endpoint | None = 
         how = d.get("how", "")
         tr["first_tool"] = how
         tr["fastpath_used"] = how == "fastpath"
-        tr["thinker_calls"] = 1 if how in ("meaning", "meaning→none") else 0
+        # The prefilter puts a mark on `how`, so the exact match below misses; a reply
+        # that counted its own asks (prefilter on) is believed, otherwise the old rule.
+        tr["thinker_calls"] = (d["thinker_calls"] if "thinker_calls" in d else
+                               1 if how in ("meaning", "meaning→none") else 0)
         tr["recall_context_tokens"] = estimate(d.get("context", ""))
         tr["cue_hit"] = d.get("fastpath_cue")
     else:
