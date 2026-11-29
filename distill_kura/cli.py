@@ -6,6 +6,8 @@
     kura glance <slug> [-s eq]        confirm one exact memory for ~150 tokens
     kura remember slug "desc" [-]     write one fact (body on stdin with `-`)
     kura annotate slug --tag landmine add tags / the three sentences to one memory
+    kura forget slug --reason "..."   erase one memory a person asked to erase (undoable)
+    kura unforget slug                bring a forgotten memory back
     kura profile show|draft|apply     the wide room's learned profile (draft → read → apply by hand)
     kura tend [-s eq]                 the watcher: quiet hours — drain → distil → weave → trail → pay-forward → tidy
     kura doctor [-s eq]               health of a store (--all for every one)
@@ -211,6 +213,14 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("annotate", help="add tags / the three sentences to one memory")
     p.add_argument("slug")
     _annotation_args(p)
+
+    p = sub.add_parser("forget", help="erase ONE memory because a person asked to — "
+                                      "moved to _still/forgotten/, undone by unforget")
+    p.add_argument("slug")
+    p.add_argument("--reason", required=True, help="why; kept in _still/tombstones.jsonl")
+
+    p = sub.add_parser("unforget", help="bring a forgotten memory back")
+    p.add_argument("slug")
 
     p = sub.add_parser("retire", help="mark OLD as superseded by NEW — a person's act, "
                                       "with the evidence manifest that proves it")
@@ -809,6 +819,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{r['old']} now reads as superseded by {r['new']} "
                   f"({r['manifest']}); the memory itself is untouched")
         return 0
+
+    if a.cmd in ("forget", "unforget"):
+        by = f"cli:{os.environ.get('USER') or 'unknown'}"
+        r = (store.forget(a.slug, a.reason, by=by) if a.cmd == "forget"
+             else store.unforget(a.slug, by=by))
+        print(json.dumps(r, ensure_ascii=False))
+        return 0 if r.get("ok") else 1
 
     if a.cmd == "annotate":
         r = store.annotate_direct(a.slug, tags=a.tag, annotations=_annotations_of(a))

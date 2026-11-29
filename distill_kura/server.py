@@ -9,6 +9,8 @@ as you configure and a client can switch modes per request:
                              the three sentences (flat or nested "annotations"), "store"}
     POST /annotate          {"slug","tags","belongs_because","keep","may_fade","store"}
                             merge onto an existing memory — the direct door
+    POST /forget            {"slug","reason","store"}  erase one memory a person asked
+                            to erase — the direct door; moved aside, never destroyed
     GET  /index             ?store=maker
     GET  /doctor            ?store=maker          (?all=1 → every store at once)
     GET  /memory/<slug>     ?store=maker
@@ -274,6 +276,12 @@ def _make_handler(reg: Registry):
                 # annotations go through `annotate_verified`, which has no route.
                 r = st.annotate_direct(p.get("slug", ""), tags=p.get("tags"),
                                        annotations=_annotations(p))
+                return self._send(200 if r.get("ok") else 403, r)
+            if path == "/forget":
+                # The direct door again. Undone only from the CLI (`kura unforget`):
+                # a person restores, so no route brings a memory back.
+                via = "http:mcp" if p.get("via") == "mcp" else "http"
+                r = st.forget(p.get("slug", ""), p.get("reason", ""), by=via)
                 return self._send(200 if r.get("ok") else 403, r)
             self._send(404, {"error": "not found", "path": path})
 

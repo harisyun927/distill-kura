@@ -244,6 +244,23 @@ TOOLS: list[dict] = [
             "required": ["slug", "description", "body"],
         },
     },
+    {
+        "name": "kura_forget",
+        "description": (
+            f"Erase ONE memory from {LABEL}. Call it ONLY when the human has explicitly "
+            "said to delete or forget that memory. Never call it on your own judgement — "
+            "not to tidy up, not because a memory looks outdated or wrong. The memory is "
+            "moved aside, not destroyed; a person can restore it with `kura unforget`."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slug": {"type": "string", "description": "The exact memory name"},
+                "reason": {"type": "string", "description": "What the human said, in one line"},
+                "store": {"type": "string", "description": "Which kura. Omit for the current one."},
+            },
+            "required": ["slug", "reason"],
+        },
+    },
 ]
 if STORE:
     # Bound to one kura: least disclosure. The other stores' names, labels and counts
@@ -254,12 +271,14 @@ if STORE:
     for _t in TOOLS:
         _t["inputSchema"].get("properties", {}).pop("store", None)
 
+WRITE_TOOLS = ("kura_remember", "kura_forget")
+
 if READONLY:
     # Read-only removes the tool from the listing AND refuses the call (see call_tool).
     # Hiding a tool is not enforcement: a host that remembers an earlier listing, or a
     # model that guesses the name, still reaches `tools/call`. Found by doing exactly
     # that — the hidden tool wrote a memory.
-    TOOLS = [t for t in TOOLS if t["name"] != "kura_remember"]
+    TOOLS = [t for t in TOOLS if t["name"] not in WRITE_TOOLS]
 
 
 def _header(store: str) -> str:
@@ -269,7 +288,7 @@ def _header(store: str) -> str:
 
 def call_tool(name: str, args: dict) -> str:
     global _session_store
-    if READONLY and name == "kura_remember":
+    if READONLY and name in WRITE_TOOLS:
         raise PermissionError(
             "this bridge is read-only: memories enter through the distiller's evidence "
             "gate, not by tool call (set KURA_READONLY=0 to allow writing)")
@@ -362,6 +381,15 @@ def call_tool(name: str, args: dict) -> str:
                                        ensure_ascii=False) + "\n")
             except OSError:
                 pass
+        return json.dumps(d, ensure_ascii=False)
+
+    if name == "kura_forget":
+        try:
+            d = http("POST", "/forget" + _q(store),
+                     {"slug": args.get("slug"), "reason": args.get("reason"), "via": "mcp"})
+        except urllib.error.HTTPError as e:
+            # A refusal (no such memory, a policy that forbids it) is an answer.
+            d = json.loads(e.read().decode() or "{}")
         return json.dumps(d, ensure_ascii=False)
 
     raise ValueError(f"unknown tool: {name}")   # unreachable: guarded above
