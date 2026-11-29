@@ -222,3 +222,80 @@ prefilter = "fts"
 [stores.m]
 path = "{tmp_path / 'm'}"
 """))
+
+
+# Every input `prefilter_cfg` would quietly replace, and the combination that can
+# never narrow. Each must stop `Registry.load()` and name the key and the value.
+SILENT = [
+    ('prefilter_top = -1', r"prefilter_top.*-1"),
+    ('prefilter_votes = -1', r"prefilter_votes.*-1"),
+    ('prefilter_min = -1', r"prefilter_min.*-1"),
+    ('prefilter_min = 0', r"prefilter_min.*>= 1.*got 0"),
+    ('prefilter_top = true', r"prefilter_top.*True"),
+    ('prefilter_votes = false', r"prefilter_votes.*False"),
+    ('prefilter_min = true', r"prefilter_min.*True"),
+    ('prefilter_top = 20.0', r"prefilter_top.*20\.0"),
+    ('prefilter_votes = 10.5', r"prefilter_votes.*10\.5"),
+    ('prefilter_min = 5.0', r"prefilter_min.*5\.0"),
+    ('prefilter_fallback = "no"', r"prefilter_fallback.*'no'"),
+    ('prefilter_fallback = 0', r"prefilter_fallback.*0"),
+    ('prefilter = 1', r"prefilter.*1"),
+    ('prefilter_top = 0\nprefilter_votes = 0', r"prefilter_top and prefilter_votes are both 0"),
+]
+
+
+@pytest.mark.parametrize("bad,named", SILENT, ids=[b for b, _ in SILENT])
+def test_registry_refuses_every_value_recall_would_quietly_replace(tmp_path, bad, named):
+    Store(name="m", path=str(tmp_path / "m")).init_files()
+    with pytest.raises(ValueError, match=r"stores\.m\.recall.*" + named):
+        Registry.load(write_config(tmp_path, f"""
+[stores.m]
+path = "{tmp_path / 'm'}"
+[stores.m.recall]
+prefilter = "fts"
+{bad}
+""".replace('prefilter = "fts"\nprefilter = 1', 'prefilter = 1')))
+
+
+@pytest.mark.parametrize("bad,_named", SILENT, ids=[b for b, _ in SILENT])
+def test_the_same_values_handed_directly_do_not_raise(tmp_path, bad, _named):
+    """No registry in between: `prefilter_cfg` still reads them defensively."""
+    import tomllib
+    s = Store(name="m", path=str(tmp_path / "m")); s.init_files()
+    c = {"prefilter": "fts", **tomllib.loads(bad)}
+    got = prefilter_cfg(s, c)
+    assert got["mode"] in ("off", "fts") and isinstance(got["fallback"], bool)
+    for k in ("prefilter_top", "prefilter_votes", "prefilter_min"):
+        assert isinstance(got[k], int) and not isinstance(got[k], bool)
+    assert recall(s, None, "q", recall_cfg=c)["how"].startswith("words")
+
+
+@pytest.mark.parametrize("ok", [
+    # the shadow store's measurement settings: must keep loading
+    'prefilter = "fts"\nprefilter_top = 20\nprefilter_votes = 10\nprefilter_min = 5\nprefilter_fallback = true',
+    'prefilter = "fts"\nprefilter_top = 0',                     # the vote alone
+    'prefilter = "fts"\nprefilter_votes = 0',                   # the words alone
+    'prefilter = "fts"\nprefilter_min = 1',
+    'prefilter = "fts"\nprefilter_top = 9223372036854775807',   # huge: kept as written
+    'prefilter = "off"\nprefilter_top = 0\nprefilter_votes = 0',  # off reads none of them
+    'prefilter_top = 3',
+])
+def test_registry_keeps_loading_values_recall_takes_as_written(tmp_path, ok):
+    Store(name="m", path=str(tmp_path / "m")).init_files()
+    reg = Registry.load(write_config(tmp_path, f"""
+[stores.m]
+path = "{tmp_path / 'm'}"
+[stores.m.recall]
+{ok}
+"""))
+    import tomllib
+    want = tomllib.loads(ok)
+    got = prefilter_cfg(reg.store("m"))
+    for k, v in want.items():
+        key = {"prefilter": "mode", "prefilter_fallback": "fallback"}.get(k, k)
+        assert got[key] == v
+
+
+def test_direct_min_zero_reads_as_the_default_not_an_empty_index(tmp_path):
+    s = a_store(tmp_path)
+    assert prefilter_cfg(s, {"prefilter": "fts", "prefilter_min": 0})["prefilter_min"] == 5

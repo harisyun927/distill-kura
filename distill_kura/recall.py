@@ -113,6 +113,40 @@ def pick_by_words(store: Store, question: str, top: int) -> list[str]:
 # `[stores.<name>.recall]`. Off unless a store asks; any value but "fts" is off.
 PREFILTER_MODES = ("off", "fts")
 PREFILTER_DEFAULTS = {"prefilter_top": 20, "prefilter_votes": 10, "prefilter_min": 5}
+# The smallest value each count may take. This one table is the range both readers
+# use: `prefilter_cfg` falls back to the default outside it, and the registry refuses
+# a value outside it at load, by name (`prefilter_problems`) — so the two cannot drift.
+# `prefilter_top = 0` means "no words" and `prefilter_votes = 0` "no vote": the other
+# source alone. `prefilter_min = 0` would hand the thinker an EMPTY index when both
+# sources found nothing, so its floor is 1.
+PREFILTER_FLOORS = {"prefilter_top": 0, "prefilter_votes": 0, "prefilter_min": 1}
+
+
+def _count_ok(key: str, v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= PREFILTER_FLOORS[key]
+
+
+def prefilter_problems(c: dict) -> list[str]:
+    """Each setting `prefilter_cfg` would not take as written, named with its value —
+    what the registry refuses at load. Also refuses `prefilter = "fts"` with both
+    sources at 0: nothing could ever be a candidate, so every recall would quietly
+    read the whole index while the operator believes the narrowing is on. With
+    `prefilter = "off"` the other keys are read by nothing and only their ranges are
+    checked."""
+    out = []
+    if "prefilter" in c and c["prefilter"] not in PREFILTER_MODES:
+        out.append(f"prefilter must be one of {list(PREFILTER_MODES)}, got {c['prefilter']!r}")
+    if "prefilter_fallback" in c and not isinstance(c["prefilter_fallback"], bool):
+        out.append(f"prefilter_fallback must be true or false, got {c['prefilter_fallback']!r}")
+    for k, floor in PREFILTER_FLOORS.items():
+        if k in c and not _count_ok(k, c[k]):
+            out.append(f"{k} must be an integer >= {floor}, got {c[k]!r}")
+    if (c.get("prefilter") == "fts" and c.get("prefilter_top", PREFILTER_DEFAULTS["prefilter_top"]) == 0
+            and c.get("prefilter_votes", PREFILTER_DEFAULTS["prefilter_votes"]) == 0):
+        out.append("prefilter_top and prefilter_votes are both 0: with prefilter = 'fts' "
+                   "nothing can be a candidate and every recall reads the whole index. "
+                   "Set one above 0, or prefilter = 'off'")
+    return out
 
 
 def prefilter_cfg(store: Store, given: dict | None = None) -> dict:
@@ -125,7 +159,7 @@ def prefilter_cfg(store: Store, given: dict | None = None) -> dict:
            "fallback": c.get("prefilter_fallback") is not False}
     for k, d in PREFILTER_DEFAULTS.items():
         v = c.get(k, d)
-        out[k] = v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else d
+        out[k] = v if _count_ok(k, v) else d
     return out
 
 

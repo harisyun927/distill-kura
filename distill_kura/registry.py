@@ -119,10 +119,12 @@ _FASTPATH_TYPES = {"enabled": bool, "gate": (int, float), "cues": bool}
 # measured 2026-09-03), which is why it is not the thinker's own 120 s default.
 _WARM_TYPES = {"enabled": bool, "question": str, "timeout": (int, float)}
 # Narrowing the index the thinker reads when tier zero is silent (`recall.py`).
-# Per store only — recall reads it from the store, the callers pass no table. An
-# unknown `prefilter` VALUE is refused at load, by name (`_check_recall`): a mistyped
-# "fst" must not leave the operator believing the narrowing is on.
-from .recall import PREFILTER_MODES as _PREFILTER_MODES  # one list
+# Per store only — recall reads it from the store, the callers pass no table. A VALUE
+# recall would not take as written (an unknown `prefilter`, a count below its floor)
+# is refused at load, by name: a mistyped "fst" or a `prefilter_top = -1` that recall
+# quietly turns into 20 must not leave the operator believing their setting is in use.
+# The ranges live in recall.py (`prefilter_problems`), the one place both read.
+from .recall import prefilter_problems as _prefilter_problems  # one range
 _RECALL_TYPES = {"prefilter": str, "prefilter_top": int, "prefilter_votes": int,
                  "prefilter_min": int, "prefilter_fallback": bool}
 # One mouth `kura pay-forward` bakes the resident map into (`payforward.py`). `url` is
@@ -276,10 +278,9 @@ def _check_types(name: str, sc: dict) -> None:
     _check_table(f"stores.{name}.warm", sc.get("warm") or {}, _WARM_TYPES)
     _check_unknown(f"stores.{name}.recall", sc.get("recall") or {}, _RECALL_TYPES)
     _check_table(f"stores.{name}.recall", sc.get("recall") or {}, _RECALL_TYPES)
-    pf = (sc.get("recall") or {}).get("prefilter")
-    if pf is not None and pf not in _PREFILTER_MODES:
-        raise ValueError(f"[stores.{name}.recall] prefilter must be one of "
-                         f"{list(_PREFILTER_MODES)}, got {pf!r}")
+    problems = _prefilter_problems(sc.get("recall") or {})
+    if problems:
+        raise ValueError(f"[stores.{name}.recall] " + "; ".join(problems))
 
 
 def _real(path: str) -> str:
