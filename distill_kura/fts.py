@@ -31,13 +31,14 @@ import unicodedata
 from typing import TYPE_CHECKING
 
 from . import fastpath
+from .store import FROZEN
 
 if TYPE_CHECKING:
     from .store import Store
 
 FILE = "fts.sqlite"
-VERSION = 1                     # bumped when the schema or what is indexed changes
-TRI_WEIGHTS = (3.0, 3.0, 2.0, 2.0, 2.0, 1.0)   # slug, title, description, tags, hook, body
+VERSION = 2                     # bumped when the schema or what is indexed changes
+TRI_WEIGHTS = (0.0, 3.0, 3.0, 2.0, 2.0, 2.0, 1.0)   # ident (unindexed), slug, title, description, tags, hook, body
 SHORT_WEIGHT = 0.5              # a 2-gram says less than a 3-gram
 MAX_OR_TERMS = 64               # bounds the fallback query of a long question
 
@@ -74,22 +75,24 @@ def _rows(store: Store):
         text = store.read_exact(slug)
         fm = store._frontmatter_of(text)
         names = dict.fromkeys(t for t in (fm.get("name", ""), titles.get(slug, "")) if t)
-        yield tuple(_norm(v) for v in (
+        # the first field is the slug exactly as the store names it (what `read_exact`
+        # takes back); only the fields after it are normalised, for matching
+        yield (slug,) + tuple(_norm(v) for v in (
             slug, " ".join(names), fm.get("description", ""),
             " ".join(store._tags_of(fm)), hooks.get(slug, ""), store._split(text)[1]))
 
 
 def _fill(con: sqlite3.Connection, store: Store, stamp: list) -> None:
     con.executescript(
-        "CREATE VIRTUAL TABLE tri USING fts5(slug, title, description, tags, hook, body,"
+        "CREATE VIRTUAL TABLE tri USING fts5(ident UNINDEXED, slug, title, description, tags, hook, body,"
         " tokenize='trigram');"
         "CREATE VIRTUAL TABLE short USING fts5(slug UNINDEXED, grams,"
         " tokenize='unicode61 remove_diacritics 0');"
         "CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);")
     n = 0
     for row in _rows(store):
-        con.execute("INSERT INTO tri VALUES (?,?,?,?,?,?)", row)
-        con.execute("INSERT INTO short VALUES (?,?)", (row[0], _short_doc(" ".join(row))))
+        con.execute("INSERT INTO tri VALUES (?,?,?,?,?,?,?)", row)
+        con.execute("INSERT INTO short VALUES (?,?)", (row[0], _short_doc(" ".join(row[1:]))))
         n += 1
     con.executemany("INSERT INTO meta VALUES (?,?)", [
         ("stamp", json.dumps(stamp)), ("version", str(VERSION)), ("count", str(n))])
@@ -118,7 +121,10 @@ def _open_ro(path: str, stamp: list) -> sqlite3.Connection | None:
 
 
 def build(store: Store) -> str:
-    """Write a fresh index for the store and return its path. Built aside, renamed in."""
+    """Write a fresh index for the store and return its path. Built aside, renamed in.
+    A frozen store is never written to: the answer then lives in memory (`_connect`)."""
+    if store.write_policy == FROZEN:
+        raise PermissionError("store is frozen")
     stamp = list(fastpath._stamp(store))       # BEFORE reading: a pour mid-build re-stales it
     target = path_of(store)
     os.makedirs(store.still, exist_ok=True)
@@ -146,11 +152,13 @@ def _connect(store: Store) -> sqlite3.Connection:
         con = _open_ro(path, stamp)
         if con is not None:
             return con
-        try:
-            build(store)
-            con = _open_ro(path, stamp)
-        except (OSError, sqlite3.Error):
-            con = None
+        con = None
+        if store.write_policy != FROZEN:        # frozen: no folder, no file; answer in memory
+            try:
+                build(store)
+                con = _open_ro(path, stamp)
+            except (OSError, sqlite3.Error):
+                con = None
         if con is None:         # `_still` not writable, or the store moved again mid-build:
             con = sqlite3.connect(":memory:", check_same_thread=False)   # answer anyway
             _fill(con, store, stamp)
@@ -189,7 +197,8 @@ def _match(con, table: str, terms: list[str], op: str) -> dict[str, float] | Non
     else:
         rank, mul = "bm25(short)", SHORT_WEIGHT
     expr = f" {op} ".join(_quote(t) for t in terms)
-    rows = con.execute(f"SELECT slug, {rank} FROM {table} WHERE {table} MATCH ?", (expr,))
+    col = "ident" if table == "tri" else "slug"
+    rows = con.execute(f"SELECT {col}, {rank} FROM {table} WHERE {table} MATCH ?", (expr,))
     return {slug: -b * mul for slug, b in rows}
 
 
@@ -201,7 +210,7 @@ def _ranked(con, long_t: list[str], short_t: list[str], op: str) -> list[tuple[s
     keys = set(parts[0])
     for p in parts[1:]:
         keys = keys & set(p) if op == "AND" else keys | set(p)
-    score = {k: round(sum(p.get(k, 0.0) for p in parts), 6) for k in keys}
+    score = {k: sum(p.get(k, 0.0) for p in parts) for k in keys}   # unrounded: ranks the list
     return sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))
 
 
@@ -224,7 +233,7 @@ def search(store: Store, query: str, limit: int = 20) -> list[tuple[str, float]]
             seen = {s for s, _ in hits}
             if len(hits) < limit:
                 hits += [h for h in _ranked(con, long_or, short_or, "OR") if h[0] not in seen]
-            return hits[:limit]
+            return [(s, round(x, 6)) for s, x in hits[:limit]]    # rounded only on the way out
         except sqlite3.DatabaseError:
             if attempt:
                 raise

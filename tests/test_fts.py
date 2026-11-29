@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import shutil
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -146,3 +147,38 @@ def test_an_unwritable_still_still_answers(tmp_path, monkeypatch):
     monkeypatch.setattr(fts, "build", refuse)
     assert slugs(fts.search(s, "ssd tier"))[0] == "ssd-tier-mission"
     assert not os.path.exists(fts.path_of(s))
+
+
+def test_a_frozen_store_gets_no_index_file(tmp_path):
+    s = a_store(tmp_path)
+    shutil.rmtree(s.still)
+    s.write_policy = "frozen"
+    assert slugs(fts.search(s, "ssd tier"))[0] == "ssd-tier-mission"
+    assert not os.path.exists(fts.path_of(s))
+    assert not os.path.exists(s.still)
+
+
+def test_the_slug_returned_is_the_file_name_as_it_is(tmp_path):
+    s = Store(name="c", path=str(tmp_path / "c"), label="c")
+    s.init_files()
+    with open(os.path.join(s.path, "Example.md"), "w", encoding="utf-8") as f:
+        f.write("---\nname: Example\ndescription: a mixed case file\n---\nzeppelinword body\n")
+    got = slugs(fts.search(s, "zeppelinword"))
+    assert got == ["Example"]
+    assert s.read_exact(got[0])
+
+
+def test_ties_in_the_rounded_score_are_ordered_by_the_real_score(tmp_path):
+    """Two memories 1e-9 apart in BM25 must not be reordered by slug."""
+    s = a_store(tmp_path)
+    con = fts._connect(s)
+    real = {"b": 1.0000004, "a": 1.0000001}        # rounds to the same 6 places
+    monkey = {"tri": real, "short": {}}
+    orig = fts._match
+    try:
+        fts._match = lambda c, table, terms, op: monkey[table] if terms else None
+        hits = fts._ranked(con, ["x"], [], "AND")
+    finally:
+        fts._match = orig
+        con.close()
+    assert [k for k, _ in hits] == ["b", "a"]
