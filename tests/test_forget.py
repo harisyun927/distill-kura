@@ -527,3 +527,64 @@ def test_retrying_a_cut_forget_finishes_it(tmp_path, monkeypatch):
     r = Store(name="t", path=s.path, forget_policy=FORGET_APPLY).forget("x", "asked")
     assert r["ok"] and r["already"] and os.listdir(s._wal_dir) == []
     assert not os.path.exists(s.file_of("x")) and [t["op"] for t in tomb_lines(s)] == ["forget"]
+
+
+# ── the index is checked by its result, read the way known_slugs reads it ────
+def test_a_title_with_brackets_really_leaves_the_index(tmp_path):
+    s = make(tmp_path)
+    assert s.remember_direct("x", "secret phone 000", "call 000", title="Phone [old]")["ok"]
+    assert "- [Phone [old]](x.md) — secret phone 000" in s.index_text().splitlines()
+    r = s.forget("x", "asked")
+    assert r["applied"] and "x" not in s.known_slugs()
+    assert "secret phone 000" not in s.index_text()
+    assert s.unforget("x")["applied"] and "x" in s.known_slugs()
+
+
+_SHAPES = [
+    "- [Phone [old]](x.md) — secret",
+    "- [Phone (old)](x.md) — secret",
+    "- [電話【旧】（古い）](x.md) — 秘密",
+    "- [X](x.md) — trigger x <!-- kept by hand -->",
+    "- family — [A](a.md) / [X](x.md) / [B](b.md)",
+    "- family — [A [1]](a.md) / [X [old]](x.md)",
+    "- family — [A](a.md) / [X [a [b]]](x.md)",
+    "- family — [A](a.md) / [X](x.md) [X2](x.md)",
+    "- [X](x.md) — one\n- [X again](x.md) — two",
+    "- [X](x.md) — trigger\n- note: see 作法(x.md) for the habit",
+    "- [X](x.md) then [A](a.md)",
+    "- [X](x.md) — see also [B](b.md)",
+    "- [X](x.md) — trigger <!-- a note that runs on\n  and closes here -->",
+]
+
+
+@pytest.mark.parametrize("shape", _SHAPES)
+def test_applied_always_means_the_index_says_so_and_nothing_else_moved(tmp_path, shape):
+    s = make(tmp_path)
+    for sl in ("a", "b", "x"):
+        assert s.remember_direct(sl, f"trigger {sl}", "body")["ok"]
+    s._write_index(shape + "\n- [A](a.md) — a\n- [B](b.md) — b\n")
+    before = s.index_text()
+    others = sorted(n for n in s.known_slugs() if n != "x")
+    r = s.forget("x", "asked")
+    if not r["applied"]:
+        assert s.index_text() == before and os.path.exists(s.file_of("x"))
+        assert tomb_lines(s) == []
+        dry = Store(name="t", path=s.path).forget("x", "asked")
+        assert dry["would_refuse"] and s.index_text() == before
+        return
+    assert "x" not in s.known_slugs()
+    assert sorted(s.known_slugs()) == others
+    u = s.unforget("x")
+    assert u["applied"] and "x" in s.known_slugs()
+    assert sorted(n for n in s.known_slugs() if n != "x") == others
+
+
+def test_the_names_gate_refuses_a_rewrite_that_drops_a_neighbour(tmp_path):
+    s = make(tmp_path)
+    before = "- family — [A](a.md) / [X](x.md)\n"
+    assert s._index_names_refusal(before, "- family\n", "x", False)
+    assert s._index_names_refusal(before, "- family — [A](a.md)\n", "x", False) is None
+    assert s._index_names_refusal(before, before, "x", False)
+    assert s._index_names_refusal("- [A](a.md)\n", "- [A](a.md)\n", "x", True)
+    assert s._index_names_refusal("- [A](a.md)\n", "- [A](a.md)\n- [X](x.md)\n",
+                                  "x", True) is None
