@@ -26,6 +26,8 @@ import os
 import re
 import secrets
 import time
+import unicodedata
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -65,6 +67,35 @@ def write_slug(name: str) -> str:
     `kura remember` (dream-propose's successor slug) can know the name it will really get
     — `_study/old` is stored as `study-old`, and `retire` only finds the stored name."""
     return re.sub(r"[^a-z0-9-]+", "-", (name or "").lower()).strip("-")
+
+
+# Forgetting (`Store.forget`) moves a memory aside into `_still/forgotten/` and appends
+# one line to `_still/tombstones.jsonl`. Both are WAL targets of their own, named by
+# these exact shapes and nothing looser: a forged intent must not be able to name any
+# other file under `_still/` (the gate key lives there).
+FORGOTTEN = "_still/forgotten"
+TOMBSTONES = "_still/tombstones.jsonl"
+_FORGOTTEN_FILE = re.compile(r"^_still/forgotten/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+                             r"(?:\.\d{8}T\d{6}Z(?:-\d+)?)?\.md$")
+# The separators a grouped index line puts between its links; only these are removed
+# together with a forgotten link, so no prose around the links is ever eaten.
+_GROUP_SEP = r"\s*[/／、,，・|]\s*"
+# Whether `forget` really moves anything, per store (`forget_policy` in kura.toml).
+# AGENTS.md: "The first forgetting pass will be a dry run that modifies nothing." So the
+# default is the dry run, and so is every value this code does not know: only the exact
+# word "apply", written by the store's owner, lets `forget` touch a file.
+FORGET_DRY_RUN = "dry-run"
+FORGET_APPLY = "apply"
+
+
+def fingerprint_text(text: str) -> str:
+    """What a fingerprint is taken over: NFKC, every whitespace run one space, ends
+    stripped. Public so the pipeline's re-entry check hashes a draft the same way."""
+    return " ".join(unicodedata.normalize("NFKC", text or "").split())
+
+
+def fingerprint(text: str) -> str:
+    return hashlib.sha256(fingerprint_text(text).encode("utf-8")).hexdigest()
 
 
 class InvalidSlug(ValueError):
@@ -181,6 +212,7 @@ class Store:
     model_profile: str | None = None    # which [model_profiles.<name>] this store may use
     persona: str | None = None          # path to persona.json (defaults to <path>/persona.json)
     charter: str | None = None          # path to charter.md  (defaults to <path>/charter.md)
+    forget_policy: str = FORGET_DRY_RUN  # "apply" alone lets `forget` move a memory
     extra: dict = field(default_factory=dict)
 
     # ── paths ────────────────────────────────────────────────────────────
@@ -871,6 +903,325 @@ class Store:
             return {"ok": True, "old": old, "new": new, "already": False, "changed": True,
                     "manifest": f"sha256:{hexd}"}
 
+    # ── forgetting: a person said "erase this" — undoable, never destroyed ──
+    def live_tombstones(self) -> list[dict]:
+        """Every memory forgotten and not restored since: the last `forget` line per
+        slug whose later `unforget` line does not exist. Oldest first. A line that does
+        not parse is skipped, not fatal — the ledger is append-only, so one bad line
+        must not hide every other mark."""
+        live: dict[str, dict] = {}
+        try:
+            lines = open(os.path.join(self.path, TOMBSTONES), encoding="utf-8").read().splitlines()
+        except OSError:
+            return []
+        for l in lines:
+            try:
+                rec = json.loads(l)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict) or not isinstance(rec.get("slug"), str):
+                continue
+            if rec.get("op") == "forget":
+                live[rec["slug"]] = rec
+            elif rec.get("op") == "unforget":
+                live.pop(rec["slug"], None)
+        return sorted(live.values(), key=lambda r: str(r.get("at", "")))
+
+    def _tombstone_bytes(self, rec: dict) -> bytes:
+        """The ledger's final bytes with `rec` appended: the WAL carries final states."""
+        p = os.path.join(self.path, TOMBSTONES)
+        old = open(p, "rb").read() if os.path.exists(p) else b""
+        if old and not old.endswith(b"\n"):
+            old += b"\n"
+        return old + json.dumps(rec, ensure_ascii=False).encode("utf-8") + b"\n"
+
+    def _index_without(self, text: str, slug: str
+                       ) -> tuple[str, list[str], list[dict], str | None]:
+        """The index with every entry of `slug` taken out → (new text, the whole lines
+        dropped, {"before","after"} per grouped line edited, why it cannot be done).
+
+        An entry is a link TARGET on the line as `known_slugs` reads it, comments
+        blanked. A line that names only `slug` is dropped whole and verbatim (a comment
+        that opens and closes on it goes too), so `unforget` puts it back as it was; on
+        a grouped line just the link and ONE separator go. Anything else would mean
+        guessing → refused. The result is then read back by `_index_names_refusal`, so
+        a line shape this cutter does not know is refused, never reported forgotten."""
+        link = rf"\[(?:[^\[\]]|\[[^\[\]]*\])+\]\({re.escape(slug)}\.md\)"
+        shown = re.sub(r"<!--.*?-->",
+                       lambda m: re.sub(r"[^\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]", " ",
+                                        m.group()),
+                       text, flags=re.S).splitlines()
+        out: list[str] = []
+        dropped: list[str] = []
+        edits: list[dict] = []
+        for i, l in enumerate(text.splitlines()):
+            targets = set(LINK_TARGET.findall(shown[i]))
+            if slug not in targets:
+                out.append(l)
+                continue
+            rest = re.sub(r"<!--.*?-->", "", l)
+            if targets == {slug} and (shown[i] == l or ("<!--" not in rest
+                                                         and "-->" not in rest)):
+                dropped.append(l)
+                continue
+            before = l
+            while shown[i] == l and slug in LINK_TARGET.findall(l):
+                l2, n = re.subn(rf"(?<=\.md\)){_GROUP_SEP}{link}", "", l, count=1)
+                if not n:
+                    l2, n = re.subn(rf"{link}{_GROUP_SEP}(?=\[)", "", l, count=1)
+                if not n:
+                    break
+                l = l2
+            if l == before:
+                return text, [before], [], (
+                    f"{slug!r} sits on an index line forget cannot cut without guessing "
+                    f"(grouped with no separator, or sharing an HTML comment); edit that "
+                    f"line by hand first: {before!r}")
+            edits.append({"before": before, "after": l})
+            out.append(l)
+        new = "\n".join(out) + "\n" if dropped or edits else text
+        return new, dropped, edits, self._index_names_refusal(text, new, slug, False)
+
+    def _index_names_refusal(self, before: str, after: str, slug: str,
+                             present: bool) -> str | None:
+        """Read an index rewrite back the way `known_slugs` reads the index, before it
+        is written: `slug` must be gone (forget) or there (unforget), and every other
+        name must stay exactly as often as it was. None when it holds, else why not."""
+        def names(t: str) -> Counter:
+            return Counter(LINK_TARGET.findall(self._uncommented(t)))
+        b, a = names(before), names(after)
+        b.pop(slug, None)
+        if (a.pop(slug, None) is not None) == present and a == b:
+            return None
+        return (f"the rewritten index would {'not ' if present else 'still '}name "
+                f"{slug!r}" + ("" if a == b else " and would change other entries")
+                + "; edit the index by hand first")
+
+    def _linked_from(self, slug: str) -> list[str]:
+        """The memories whose text carries `[[slug]]` — left as they are by `forget`,
+        and named in its dry run so a person sees what would point at nothing."""
+        out = []
+        for s in self.slugs():
+            if s == slug:
+                continue
+            try:
+                text = open(self.file_of(s), encoding="utf-8", errors="ignore").read()
+            except OSError:
+                continue
+            if slug in self.links_of(text):
+                out.append(s)
+        return out
+
+    def _forgotten_name(self, slug: str) -> tuple[str | None, str | None]:
+        """Where `forget` would keep the copy → (name, None), or (None, why not).
+        `_still/forgotten/<slug>.md`, or a stamped name when that one is taken, so a copy
+        never overwrites an earlier one. A link where the copy would go — the folder or
+        the name itself, dangling or not — is refused, never written through: nothing
+        this store writes there is a link, so one is somebody else's doing."""
+        fdir = os.path.join(self.path, FORGOTTEN)
+        if os.path.islink(fdir) or not contained(self.path, fdir):
+            return None, f"{FORGOTTEN}/ is a link or leaves the store; refusing to keep " \
+                         f"a copy through it"
+        kept = f"{FORGOTTEN}/{slug}.md"
+        stamp, n = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), 1
+        while os.path.lexists(os.path.join(self.path, kept)):
+            if os.path.islink(os.path.join(self.path, kept)):
+                return None, f"{kept!r} is already a link; refusing to write the copy over it"
+            n += 1
+            kept = f"{FORGOTTEN}/{slug}.{stamp}{'' if n == 2 else f'-{n}'}.md"
+        return kept, None
+
+    def forget(self, slug: str, reason: str, by: str = "unknown") -> dict:
+        """Take ONE memory out of the store because a person said to erase it — or, by
+        default, only say what that would do.
+
+        Unless this store's `forget_policy` is exactly "apply", this is the dry run
+        AGENTS.md asks the first forgetting pass to be: it modifies nothing, creates
+        nothing (not even `_still/forgotten/`, the ledger or the lock), and runs on a
+        frozen store too. The answer names the file that would move, the index lines
+        that would go (verbatim), the grouped lines that would be edited, the memories
+        whose `[[links]]` would be left pointing at nothing, and every reason applying
+        would be refused. `applied` says which of the two happened."""
+        if self.forget_policy != FORGET_APPLY:
+            return self._forget_dry_run(slug, reason)
+        r = self._forget_apply(slug, reason, by)
+        return {**r, "applied": bool(r.get("changed")), "dry_run": False}
+
+    def _forget_dry_run(self, slug: str, reason: str) -> dict:
+        name = self._clean(slug)
+        base = {"applied": False, "dry_run": True, "forget_policy": self.forget_policy,
+                "slug": name, "changed": False}
+        s = self.resolve_exact(name)
+        if not s:
+            prior = {r["slug"]: r for r in self.live_tombstones()}.get(name)
+            if prior:
+                return {**base, "ok": True, "already": True, "kept_as": prior.get("kept_as")}
+            return {**base, "ok": False, "error": f"no memory named {name!r} in store "
+                                                  f"'{self.name}'"}
+        if not is_memory_file(f"{s}.md"):
+            return {**base, "ok": False, "error": f"{s!r} is not a memory forget can take "
+                                                  f"(study notes are kept by hand)"}
+        refusals = []
+        if (r := self._direct_refused()) or (r := self._substitution_refusal()):
+            refusals.append(r["error"])
+        if not (reason or "").strip():
+            refusals.append("forget needs a reason (it is kept in the tombstone)")
+        _, dropped, edits, why = self._index_without(self.index_text(), s)
+        if why:
+            refusals.append(why)
+            dropped, edits = [], []
+        kept, why = self._forgotten_name(s)
+        if why:
+            refusals.append(why)
+        return {**base, "ok": True, "already": False, "would_move": f"{s}.md",
+                "would_keep_as": kept, "index_lines": dropped,
+                "index_edits": edits, "grouped": bool(edits),
+                "linked_from": self._linked_from(s), "would_refuse": refusals}
+
+    def _forget_apply(self, slug: str, reason: str, by: str) -> dict:
+        """The real move, under `forget_policy = "apply"` only.
+
+        Not `retire` (a memory superseded keeps its line and points at its successor):
+        a forgotten memory leaves the index and the store's names. It is never
+        destroyed — the file moves to `_still/forgotten/` and one line is appended to
+        `_still/tombstones.jsonl`, so `unforget` can bring it back. [[links]] to it
+        from other memories and `_still/edges.json` are left as they are: every reader
+        resolves through `slug_set()`, which no longer holds the name, and edges are
+        re-derived because the revision moves. The direct door: refused unless the
+        store is `direct-allowed`, like `remember_direct`.
+
+        One WAL transaction, applied in this order so that no crash point leaves the
+        file indexed-but-gone-from-the-ledger the other way round: copy aside →
+        unlink the memory → index → ledger. Replay finishes whatever a crash cut."""
+        if (r := self._direct_refused()) or (r := self._substitution_refusal()):
+            return r
+        reason = (reason or "").replace("\n", " ").strip()
+        if not reason:
+            return {"ok": False, "error": "forget needs a reason (it is kept in the tombstone)"}
+        name = self._clean(slug)
+        with self._locked():
+            s = self.resolve_exact(name)
+            if not s:
+                prior = {r["slug"]: r for r in self.live_tombstones()}.get(name)
+                if prior:
+                    return {"ok": True, "slug": name, "already": True, "changed": False,
+                            "kept_as": prior.get("kept_as")}
+                return {"ok": False, "error": f"no memory named {name!r} in store '{self.name}'"}
+            if not is_memory_file(f"{s}.md"):
+                return {"ok": False, "error": f"{s!r} is not a memory forget can take "
+                                              f"(study notes are kept by hand)"}
+            cur = self.index_text()
+            new_index, dropped, edits, why = self._index_without(cur, s)
+            grouped = bool(edits)
+            if why:
+                return {"ok": False, "error": why}
+            with open(self.file_of(s), "rb") as f:
+                data = f.read()
+            text = data.decode("utf-8", errors="ignore")
+            fm = self._frontmatter_of(text)
+            kept, why = self._forgotten_name(s)
+            if why:
+                return {"ok": False, "error": why}
+            title = next((t for t, sl in LINK.findall(self._uncommented(cur)) if sl == s), "")
+            rec = {"v": 1, "op": "forget", "slug": s, "title": title,
+                   "description": fm.get("description", ""),
+                   "body_sha256": fingerprint(self._split(text)[1]),
+                   "reason": reason, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                   "by": str(by or "unknown"), "kept_as": kept,
+                   "index_lines": dropped, "grouped": grouped}
+            targets: dict[str, bytes | None] = {kept: data, f"{s}.md": None}
+            if new_index != cur:
+                targets[INDEX] = new_index.encode("utf-8")
+            targets[TOMBSTONES] = self._tombstone_bytes(rec)
+            if (r := self._tx_refusal(targets)):
+                return r
+            self._commit(s, "forget", targets, ordered=True)
+            self._titles = None
+            self._slugs_cache = None
+            return {"ok": True, "slug": s, "already": False, "changed": True, "kept_as": kept,
+                    "index": "grouped" if grouped else ("removed" if dropped else "absent")}
+
+    def unforget(self, slug: str, by: str = "unknown") -> dict:
+        """Bring a forgotten memory back: file, index entry (the lines `forget` dropped,
+        appended at the end; a grouped line gets an own line instead), and an
+        `unforget` line in the ledger — the `forget` line stays, nothing is erased.
+        With nothing really forgotten under that name it touches nothing at all — not
+        even the lock — so a dry-run store stays exactly as it was. The ledger is a file
+        a person can edit, so nothing in it is trusted: the name must be one a memory
+        may carry, the copy `_still/forgotten/<that name>…`, and `_tx_refusal` judges
+        every target before anything is written."""
+        name = self._clean(slug)
+        missing = {"ok": False, "applied": False,
+                   "error": f"no forgotten memory named {name!r} in store '{self.name}'"}
+        if not is_memory_file(f"{name}.md"):
+            return {"ok": False, "applied": False,
+                    "error": f"{name!r} is not a name a memory can carry"}
+        # A crash that cut a transaction for this name is not "nothing forgotten": go
+        # through the lock, whose replay finishes it, as every write door does.
+        pending = [op for op, sl in self._wal_pending() if sl == name]
+        if not pending and name not in {r["slug"] for r in self.live_tombstones()}:
+            return missing
+        if (r := self._direct_refused()) or (r := self._substitution_refusal()):
+            return {**r, "applied": False}
+        with self._locked():
+            rec = {r["slug"]: r for r in self.live_tombstones()}.get(name)
+            if not rec:
+                if "unforget" in pending and self.resolve_exact(name):
+                    return {"ok": True, "applied": True, "slug": name, "replayed": True}
+                return missing
+            kept = str(rec.get("kept_as") or "")
+            src = os.path.join(self.path, kept)
+            if not (_FORGOTTEN_FILE.match(kept)
+                    and kept[len(FORGOTTEN) + 1:].split(".")[0] == name):
+                return {"ok": False, "applied": False,
+                        "error": f"the forgotten copy {kept!r} is not one forget keeps "
+                                 f"for {name!r}"}
+            if (os.path.islink(src) or os.path.islink(os.path.dirname(src))
+                    or not contained(self.path, src)):
+                # `forget` never leaves a link here. Reading through one would take a
+                # file from outside the store in as this memory — the read every other
+                # door refuses by `contained()`.
+                return {"ok": False, "applied": False,
+                        "error": f"the forgotten copy {kept!r} is a link or leaves the "
+                                 f"store; refusing to restore through it"}
+            if not os.path.isfile(src):
+                return {"ok": False, "applied": False,
+                        "error": f"the forgotten copy {kept!r} is not there"}
+            if os.path.lexists(self.file_of(name)):
+                return {"ok": False, "applied": False,
+                        "error": f"a memory named {name!r} exists again; "
+                                 f"restoring would overwrite it"}
+            with open(src, "rb") as f:
+                data = f.read()
+            cur = self.index_text()
+            # Only one-line entries for this name go back; anything else is not what
+            # forget dropped, and the fallback line is built from one-line text.
+            lines = [l for l in rec.get("index_lines") or [] if isinstance(l, str)
+                     and l.splitlines() == [l]
+                     and set(LINK_TARGET.findall(self._uncommented(l))) == {name}] or [
+                self._index_line(" ".join(str(rec.get("title") or "").split()) or name, name,
+                                 " ".join(str(rec.get("description") or "").split()) or name)]
+            # Already entered = a link TARGET as `known_slugs` reads it, not prose `(x.md)`.
+            if name in LINK_TARGET.findall(self._uncommented(cur)):
+                lines = []
+            sep = "" if (not cur or cur.endswith("\n")) else "\n"
+            back = {"v": 1, "op": "unforget", "slug": name, "from": kept,
+                    "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "by": str(by or "unknown")}
+            targets: dict[str, bytes | None] = {TOMBSTONES: self._tombstone_bytes(back)}
+            if lines:
+                new_index = cur + sep + "\n".join(lines) + "\n"
+                if (why := self._index_names_refusal(cur, new_index, name, True)):
+                    return {"ok": False, "applied": False, "error": why}
+                targets[INDEX] = new_index.encode("utf-8")
+            targets[f"{name}.md"] = data
+            targets[kept] = None
+            if (r := self._tx_refusal(targets)):
+                return r
+            self._commit(name, "unforget", targets, ordered=True)
+            self._titles = None
+            self._slugs_cache = None
+            return {"ok": True, "applied": True, "slug": name, "restored_from": kept}
+
     def annotate_direct(self, slug: str, tags=None, annotations: dict | None = None) -> dict:
         if (r := self._direct_refused()):
             return r
@@ -1115,20 +1466,27 @@ class Store:
     def _wal_quarantine(self) -> str:
         return os.path.join(self.still, "wal-quarantine")
 
-    def _commit(self, slug: str, op: str, targets: dict[str, bytes]) -> int:
+    def _commit(self, slug: str, op: str, targets: dict[str, bytes | None],
+                ordered: bool = False) -> int:
         """Commit one canonical change — the final bytes of each file — through
-        the WAL. Must be called under `_locked()`. Returns the new revision."""
+        the WAL. Must be called under `_locked()`. Returns the new revision.
+        A `None` value unlinks that file (forget); `ordered` applies the targets in
+        the dict's own order instead of memory-then-index."""
         rev = self.revision() + 1
         txid = f"{time.time_ns():020d}-{os.getpid()}"
         txdir = os.path.join(self._wal_dir, txid)
         os.makedirs(txdir)
         files = []
-        for i, target in enumerate(sorted(targets)):
+        for i, target in enumerate(targets if ordered else sorted(targets)):
+            if targets[target] is None:
+                files.append({"target": target, "delete": True})
+                continue
             pname = f"payload-{i}"
             self._write_synced(os.path.join(txdir, pname), targets[target])
             files.append({"payload": pname, "target": target,
                           "sha256": hashlib.sha256(targets[target]).hexdigest()})
-        intent = {"txid": txid, "slug": slug, "op": op, "next_revision": rev, "files": files}
+        intent = {"txid": txid, "slug": slug, "op": op, "next_revision": rev, "files": files,
+                  **({"ordered": True} if ordered else {})}
         # The intent is written LAST: its presence, with every hash checking out, is
         # what makes the promise binding. A crash before this point promised nothing
         # (the leftover is quarantined, loudly, with canonical files untouched).
@@ -1143,17 +1501,52 @@ class Store:
         """Keep the promise: memory file first, index second, revision third, then
         clear the WAL entry. The same order on commit and on replay, so a crash at
         ANY point re-runs to the same final state."""
-        for e in sorted(intent["files"], key=lambda e: e["target"] == INDEX):
+        entries = (intent["files"] if intent.get("ordered") is True else
+                   sorted(intent["files"], key=lambda e: e["target"] == INDEX))
+        dirs = {self.path}
+        for e in entries:
+            dest = os.path.join(self.path, e["target"])
+            dirs.add(os.path.dirname(dest))
+            if e.get("delete") is True:
+                try:                        # replay of an applied unlink: already gone
+                    os.unlink(dest)
+                except FileNotFoundError:
+                    pass
+                continue
             with open(os.path.join(txdir, e["payload"]), "rb") as f:
                 data = f.read()
-            self._replace_file(os.path.join(self.path, e["target"]), data)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            self._replace_file(dest, data)
         # max(): a replay of an already-applied transaction must not wind back.
         self._set_revision(max(self.revision(), int(intent["next_revision"])))
-        self._fsync_dir(self.path)
+        for d in sorted(dirs):
+            self._fsync_dir(d)
         for fn in os.listdir(txdir):
             os.unlink(os.path.join(txdir, fn))
         os.rmdir(txdir)
         self._fsync_dir(self._wal_dir)
+
+    def _bad_target(self, target, delete: bool) -> bool:
+        """A target no honest forget/unforget/replay writes: not the index, the ledger,
+        a memory or a forgotten copy (the same predicate `_write` refuses slugs with);
+        outside the store after links; or the index / ledger to unlink, whose loss no
+        replay could take back."""
+        if not isinstance(target, str) or not (
+                target in (INDEX, TOMBSTONES) or _FORGOTTEN_FILE.match(target)
+                or is_memory_file(target)):
+            return True
+        if not contained(self.path, os.path.join(self.path, target)):
+            return True
+        return delete and target in (INDEX, TOMBSTONES)
+
+    def _tx_refusal(self, targets: dict) -> dict | None:
+        """The gate forget and unforget pass before `_commit`, which applies directly:
+        their names come from a ledger a person can edit. `_write` / `retire` keep
+        their own checks (they also write `_study/` notes this predicate refuses)."""
+        bad = [t for t in targets if self._bad_target(t, targets[t] is None)]
+        return {"ok": False, "applied": False,
+                "error": f"refusing to commit {bad!r}: not a name this store writes, "
+                         f"or outside it"} if bad else None
 
     def _wal_intact(self, txdir: str) -> dict | None:
         """The parsed intent when the transaction is complete and true; None when
@@ -1174,13 +1567,11 @@ class Store:
             if not isinstance(e, dict):
                 return None
             target, payload, sha = e.get("target"), e.get("payload"), e.get("sha256")
-            if not (isinstance(target, str) and isinstance(payload, str) and isinstance(sha, str)):
+            if self._bad_target(target, e.get("delete") is True):
                 return None
-            # The index or a memory, judged by the same predicate `_write` refuses
-            # slugs with: anything else is a name no honest commit could have written.
-            if target != INDEX and not is_memory_file(target):
-                return None
-            if not contained(self.path, os.path.join(self.path, target)):
+            if e.get("delete") is True:
+                continue
+            if not (isinstance(payload, str) and isinstance(sha, str)):
                 return None
             if os.path.basename(payload) != payload:
                 return None
@@ -1192,6 +1583,23 @@ class Store:
             if hashlib.sha256(data).hexdigest() != sha:
                 return None
         return intent
+
+    def _wal_pending(self) -> list[tuple]:
+        """(op, slug) of each transaction a crash left in the WAL. Read only to decide
+        that a no-op answer must first take the lock; replay still judges each one."""
+        try:
+            txids = sorted(os.listdir(self._wal_dir))
+        except OSError:
+            return []
+        out = []
+        for t in txids:
+            try:
+                with open(os.path.join(self._wal_dir, t, "intent.json"), encoding="utf-8") as f:
+                    i = json.load(f)
+                out.append((i.get("op"), i.get("slug")))
+            except (OSError, ValueError, AttributeError):
+                out.append((None, None))
+        return out
 
     def _wal_replay(self) -> dict:
         """Finish what a crash interrupted. Must run under the lock, BEFORE any new
